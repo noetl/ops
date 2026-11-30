@@ -43,6 +43,11 @@ scripts/local-build/noetl-publish-mac.sh --repo server --latest --push       # +
   runs heavy steps through `~/.cargo-queue`.
 - Nothing is published unless `--upload` / `--push` is given. `--push` needs `podman login ghcr.io` with a token that
   has `write:packages`; `--upload` needs `gh auth login` (repo scope). No secret is ever read or printed.
+- cli `--upload` also adds/replaces one line in the release's `checksums.txt`:
+  `<sha256>  dist/bins-darwin-arm64/noetl-vX.Y.Z-darwin-arm64.tar.gz` (same `sha256sum` format and `dist/bins-<target>/` naming as
+  release.yml writes for the other assets; the sha is checked against the real tarball). The original is backed up under the output
+  dir, other lines are never touched, and a failed download or unexpected format aborts without uploading. To fix an existing
+  release without rebuilding: `--repo cli --version X.Y.Z --checksums-only` (add `--dry-run` to only see the diff).
 - The release workflows skip these jobs on GitHub unless the repo variable `MACOS_BUILDS_ON_GITHUB` (cli) or
   `ARM_BUILDS_ON_GITHUB` (server, worker) is `true`. Set it to roll back.
 - `:latest` of the server/worker image is only moved once both architectures exist
