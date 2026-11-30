@@ -45,11 +45,40 @@ policies were undeclared, and the GMP path had no receiver.
 ## Applying
 
 ```bash
-./ci/monitoring/apply-alertpolicies.sh --dry-run   # show what would change
-./ci/monitoring/apply-alertpolicies.sh             # apply
+./ci/monitoring/apply-alertpolicies.sh --dry-run                 # field-level live-vs-repo diff; ONE GET, no writes
+./ci/monitoring/apply-alertpolicies.sh --dry-run --only 'mirror lag'
+./ci/monitoring/apply-alertpolicies.sh --only 'mirror lag'       # apply one policy (regex on displayName)
+./ci/monitoring/apply-alertpolicies.sh                           # apply everything
+./ci/monitoring/check-alertpolicies.sh --live                    # read-only drift report
 ```
 
-Idempotent — matches on `displayName`, PATCHes what exists, POSTs what does not.
+**The repo is the source of truth** (noetl/ops#401). Every managed field —
+PromQL query, `duration`, `evaluationInterval`, documentation, channels,
+`severity`, `userLabels.priority`, `alertStrategy.notificationPrompts` — is
+overwritten from the JSON, so a console edit is reverted by the next apply.
+Run `--dry-run` first: it prints exactly which fields differ.
+
+Idempotent — matches on `displayName`, skips policies that are already identical,
+PATCHes what differs, POSTs what does not exist.
+
+### Per-policy keys beyond the PromQL condition (noetl/ops#401)
+
+| key | values | meaning |
+| :-- | :-- | :-- |
+| `severity` | `CRITICAL` / `ERROR` / `WARNING` | Cloud Monitoring severity, shown in the mail subject and incident list |
+| `priority` | `p1` … `p4` | applied as `userLabels.priority`; the routing key if channels are ever split |
+| `notificationPrompts` | `["OPENED"]` or `["OPENED","CLOSED"]` (default) | `["OPENED"]` = no resolve mail |
+
+P1 is reserved for conditions that are both sustained and stop the platform
+(tier DEMOTED, writer refusing appends, commands not reaching the bus, gateway
+auth disabled, worker pool completing nothing, tier appends failing,
+replication stalled). Mirror lag is P4 and opened-only. `check-alertpolicies.sh`
+fails CI when a policy has no severity or priority.
+
+Queries aggregate `by (cluster, namespace, pod)` when the source is a single
+server or writer pod, and `by (cluster, namespace)` when they deliberately sum a
+worker fleet. That way incidents carry real labels instead of `__missing__`,
+without opening one incident per worker replica.
 It **never deletes**: a policy dropped from the JSON stays live and is reported
 at the end, because silently removing a paging rule is a worse failure than
 leaving a stale one.

@@ -1,12 +1,22 @@
 # Runbook — async event-log mirror (noetl/ai-meta#155 Option 3)
 
-The alerts in `ci/manifests/noetl/gmp/rules-ehdb-mirror-lag.yaml` (prod) and
-`ci/manifests/noetl/vmrule-ehdb-mirror-lag.yaml` (kind) all point here.
+The alerts that page are the Cloud Monitoring policies in
+[`ci/monitoring/alertpolicies.json`](../ci/monitoring/alertpolicies.json)
+(prod). Their twins in `ci/manifests/noetl/gmp/rules-ehdb-mirror-lag.yaml` are
+inert on prod (no Alertmanager receiver, see `ci/monitoring/README.md`), and
+`ci/manifests/noetl/vmrule-ehdb-mirror-lag.yaml` is kind. All of them point here.
+
+> **Which object is the server.** In prod the server is the **StatefulSet
+> `noetl-server-rust-embedded`** (pod `noetl-server-rust-embedded-0`, container
+> `noetl-server`). `deployment/noetl-server` is a dev manifest (`ci/manifests/dev`), not prod, and
+> `deploy/noetl-server-rust` is pinned to `replicas: 0`, so `set env` on it
+> is a silent no-op and `exec` into it fails. Every command below targets the
+> StatefulSet. Note that `set env` on a StatefulSet rolls its pod.
 
 ## The one-line revert
 
 ```bash
-kubectl -n noetl set env deployment/noetl-server NOETL_EHDB_EVENTLOG_MIRROR_ASYNC=false
+kubectl -n noetl set env statefulset/noetl-server-rust-embedded NOETL_EHDB_EVENTLOG_MIRROR_ASYNC=false
 ```
 
 That restores the inline mirror. It costs ~8.4 s per Muno planner turn and it
@@ -17,7 +27,7 @@ queue drains on shutdown so the roll loses nothing.
 with no async mirror behind it is a blind spot with no benefit:
 
 ```bash
-kubectl -n noetl set env deployment/noetl-server NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS=0
+kubectl -n noetl set env statefulset/noetl-server-rust-embedded NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS=0
 ```
 
 ## What this changed, in one paragraph
@@ -54,8 +64,8 @@ combination: the mirror is queued and the comparator has no window, so it will
 demote the tier on its own liveness. Check both together:
 
 ```bash
-kubectl -n noetl get deployment noetl-server -o json \
-  | jq -r '.spec.template.spec.containers[0].env[]
+kubectl -n noetl get statefulset noetl-server-rust-embedded -o json \
+  | jq -r '.spec.template.spec.containers[] | select(.name=="noetl-server") | .env[]
            | select(.name|test("MIRROR_ASYNC|LAG_TOLERANCE"))
            | "\(.name)=\(.value)"'
 ```
@@ -65,7 +75,7 @@ trust over the manifest (`representation-drift.md` — read the original, not th
 copy):
 
 ```bash
-kubectl -n noetl exec deploy/noetl-server -- \
+kubectl -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- \
   wget -qO- 127.0.0.1:8082/metrics \
   | grep -E 'mirror_async_enabled|parity_lag_tolerance_seconds'
 ```
@@ -74,14 +84,28 @@ kubectl -n noetl exec deploy/noetl-server -- \
 
 ### EhdbMirrorLagExceedsParityWindow
 
+Cloud Monitoring policy: **"NoETL EHDB: mirror lag exceeds the parity tolerance
+window"** — WARNING / P4, fires after **30 min** sustained, **no resolve mail**
+(noetl/ops#401). It is a leading indicator, not the page: if lag really costs
+data integrity, the DEMOTED (P1) and divergence (P2) policies fire on their own.
+
 The measured p99 enqueue→durable lag has passed the window the comparator was
-told to allow. Events are aging out of the window while still queued, so they
+told to allow.
+
+> ⚠ **A reading of exactly 60 means "saturated", not "60 seconds".** The
+> histogram's highest finite bucket is `le="60"` (buckets: 0.005 … 10, 30, 60,
+> +Inf), so `histogram_quantile` caps at 60 and any lag above a minute reads as
+> 60. Over 2026-11-17..30 prod p99 sat at that cap most of the time. Buckets
+> above 60 s are planned on the EHDB side
+> ([noetl/ehdb#444](https://github.com/noetl/ehdb/issues/444)); they are
+> defined in the binary, not in this repo, and the threshold (the published
+> tolerance gauge, 30 s) is not changed here. Events are aging out of the window while still queued, so they
 will be reported as `missing_event` and the serve policy will demote a tier that
 is healthy.
 
 1. Check whether the queue is backed up or the tier is slow:
    ```bash
-   kubectl -n noetl exec deploy/noetl-server -- wget -qO- 127.0.0.1:8082/metrics \
+   kubectl -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- wget -qO- 127.0.0.1:8082/metrics \
      | grep -E 'mirror_pending_events|mirror_queue_depth|mirror_queue_total'
    ```
 2. If `pending_events` is high → the tier service is slow. Look at the writer
@@ -102,7 +126,7 @@ healthy — this is why the alert watches the pending gauge instead. Check the
 relay:
 
 ```bash
-kubectl -n noetl logs deploy/noetl-server --tail=200 \
+kubectl -n noetl logs statefulset/noetl-server-rust-embedded -c noetl-server --tail=200 \
   | grep -E 'event-log tier mirror relay failed|mirror queue'
 ```
 
@@ -151,7 +175,7 @@ uses. A failure voids every verdict it has published, including every
 `divergence_total == 0`.
 
 ```bash
-kubectl -n noetl exec deploy/noetl-server -- \
+kubectl -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- \
   wget -qO- 127.0.0.1:8082/api/ehdb/parity/self-test | jq '.controls[] | select(.expected == false)'
 ```
 
@@ -159,9 +183,32 @@ If the failing control is **`lag_beyond_window`**, the tolerance is swallowing a
 real divergence. Set `..._LAG_TOLERANCE_SECS=0` immediately; the comparator is
 the tier's only protection and it is currently not providing it.
 
-## ⚠ These alerts currently page nobody
+## Who gets paged, and a routing recommendation
 
-Prod has **zero notificationChannels** ([noetl/ai-meta#238](https://github.com/noetl/ai-meta/issues/238)).
-A firing rule is visible in Metrics Explorer and reaches no human. ops#258
-tracks the fix. Until it lands, treat the async flag as requiring an operator
-watching the metrics rather than as covered by alerting.
+~~Prod has zero notificationChannels~~ — **stale, and wrong since 2026-08-19.**
+Every policy in `ci/monitoring/alertpolicies.json` is attached to email channel
+`8780236184765331124` (`shastaratech@gmail.com`), and delivery was verified
+(see `ci/monitoring/README.md`; ai-meta#238 described the state before that).
+Checked live 2026-11-30: 26 policies, every one with exactly that channel.
+
+The problem now is the opposite: **one personal inbox gets everything**, with no
+severity and no grouping. Nov 16–29 that was 291 mails, 186 of them from the
+flapping mirror-lag policy (noetl/ops#401). Fixed in the policies: severities
+(P1 CRITICAL … P4 WARNING, `severity` + `userLabels.priority`), a 30-min settle
+and opened-only notifications on mirror lag, and `cluster`/`namespace`/`pod` labels
+instead of `__missing__`.
+
+**Recommended next (not done, needs the owner's call and a credential):**
+
+1. **Route by severity.** CRITICAL/P1 → a paging channel (PagerDuty, or a
+   Slack channel with mobile push); ERROR/WARNING → a Slack channel or a
+   shared/group inbox (e.g. a Google Group), not a personal Gmail. Cloud
+   Monitoring supports one channel list per policy, so this is a second channel
+   id in `alertpolicies.json` keyed by severity in `apply-alertpolicies.sh`.
+2. **Re-run the delivery test** in `ci/monitoring/README.md` for any new
+   channel — attachment is not delivery.
+3. If volume is still high, set `alertStrategy.notificationChannelStrategy`
+   (renotify interval) or move P3/P4 to a digest, rather than raising
+   thresholds.
+4. The GMP `Rules` path stays inert until an Alertmanager receiver exists;
+   grouping (`group_by`, `group_wait`) would be available there.

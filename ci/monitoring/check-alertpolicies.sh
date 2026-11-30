@@ -94,6 +94,25 @@ nometric = [p.get("displayName", "?") for p in pol
 if nometric:
     fails.append(f"queries with no metric-shaped identifier: {sorted(nometric)}")
 
+# Severity hygiene (noetl/ops#401). Every policy carries a Cloud Monitoring
+# severity and a priority label, so a P1 page and a P4 flap are distinguishable
+# in the inbox and in any future routing. Without them all 28 policies arrived
+# looking identical, which is how a flapping lag alert drowned a real DEMOTED.
+SEV = {"CRITICAL", "ERROR", "WARNING"}
+PRI = {"p1", "p2", "p3", "p4"}
+nosev = [p.get("displayName", "?") for p in pol if p.get("severity") not in SEV]
+if nosev:
+    fails.append(f"policies without severity in {sorted(SEV)}: {sorted(nosev)}")
+nopri = [p.get("displayName", "?") for p in pol if p.get("priority") not in PRI]
+if nopri:
+    fails.append(f"policies without priority in {sorted(PRI)}: {sorted(nopri)}")
+badnp = [p.get("displayName", "?") for p in pol
+         if "notificationPrompts" in p
+         and (not p["notificationPrompts"] or set(p["notificationPrompts"]) - {"OPENED", "CLOSED"}
+              or "OPENED" not in p["notificationPrompts"])]
+if badnp:
+    fails.append(f"notificationPrompts must include OPENED and only OPENED/CLOSED: {sorted(badnp)}")
+
 if fails:
     print(f"\nFAIL ({len(fails)} problem class(es)):")
     for f in fails:
@@ -122,11 +141,18 @@ if [ "$LIVE" -eq 1 ]; then
     exit 0
   fi
   PROJ="${PROJECT_ID:-shastaratech-noetl-prod}"
-  curl -s -H "Authorization: Bearer $TOK" \
-    "https://monitoring.googleapis.com/v3/projects/$PROJ/alertPolicies" \
-  | FILE="$FILE" python3 - <<'PY'
+  # ⚠ The response goes through the ENVIRONMENT, not a pipe: `curl | python3 - <<'PY'`
+  # gives python the heredoc as stdin, so the old pipe form read an empty
+  # string and --live crashed with a JSONDecodeError every time (noetl/ops#401).
+  LIVE_JSON=$(curl -s -H "Authorization: Bearer $TOK" \
+    "https://monitoring.googleapis.com/v3/projects/$PROJ/alertPolicies?pageSize=1000")
+  LIVE_JSON="$LIVE_JSON" FILE="$FILE" python3 - <<'PY'
 import json, os, sys
-live = json.load(sys.stdin).get("alertPolicies", [])
+_resp = json.loads(os.environ["LIVE_JSON"] or "{}")
+if "alertPolicies" not in _resp:
+    print(f"  FAIL: unexpected list response, keys={list(_resp)[:5]} — this says NOTHING about live drift.")
+    sys.exit(1)
+live = _resp["alertPolicies"]
 raw = json.load(open(os.environ["FILE"]))
 pol = raw if isinstance(raw, list) else raw.get("policies", raw)
 ln = {p.get("displayName") for p in live}
@@ -152,15 +178,26 @@ for p in pol:
     d = p.get("displayName")
     l = by_l.get(d)
     if not l: continue
-    ct = p.get("duration")
-    lt = next((
-        (c.get("conditionThreshold") or {}).get("duration")
-        for c in l.get("conditions", [])
-        if (c.get("conditionThreshold") or {}).get("duration") is not None
-    ), None)
-    if ct is not None and lt is not None and ct != lt:
+    # ⚠ Every policy here is a PromQL condition. This used to read
+    # `conditionThreshold`, which none of them have, so the drift check below
+    # compared nothing and could never report (found while fixing noetl/ops#401).
+    lc = next((c.get("conditionPrometheusQueryLanguage") for c in l.get("conditions", [])
+               if c.get("conditionPrometheusQueryLanguage")), None)
+    if lc is None:
+        print(f"  ⚠ LIVE POLICY HAS NO PromQL CONDITION: {d!r}")
+        continue
+    ct, lt = p.get("duration"), lc.get("duration", "0s")
+    if ct is not None and ct != lt:
         # ⭐ The 2026-10-15 incident in one line: committed 1800s, live 0s.
         print(f"  ⚠ DURATION DRIFT on {d!r}: committed={ct!r} live={lt!r}")
+    if p.get("query") != lc.get("query"):
+        print(f"  ⚠ QUERY DRIFT on {d!r}")
+    if p.get("severity") and p.get("severity") != l.get("severity"):
+        print(f"  ⚠ SEVERITY DRIFT on {d!r}: committed={p.get('severity')!r} live={l.get('severity')!r}")
+    want_np = sorted(p.get("notificationPrompts") or ["OPENED", "CLOSED"])
+    have_np = sorted((l.get("alertStrategy") or {}).get("notificationPrompts") or ["OPENED", "CLOSED"])
+    if want_np != have_np:
+        print(f"  ⚠ NOTIFICATION-PROMPTS DRIFT on {d!r}: committed={want_np} live={have_np}")
 if not only_c and not only_l:
     print("  no membership drift")
 PY
