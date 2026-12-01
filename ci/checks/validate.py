@@ -29,7 +29,7 @@ import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 3}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -225,6 +225,46 @@ def check_iap_state() -> bool:
     return report("iap-state", len(cases), failures)
 
 
+def check_runbook_targets() -> bool:
+    """noetl/ehdb#444.  A runbook an EHDB alert links to must name the workload
+    that actually serves prod.  `noetl-ehdb-mirror-async.md`'s one-line revert
+    said `deployment/noetl-server`; prod serves from
+    `statefulset/noetl-server-rust-embedded` and the old deployments are 0/0, so
+    the documented revert was a silent no-op during the 2026-11-28 alert flood.
+
+    The serving name is read from the as-built manifest, not hardcoded here, and
+    the runbooks are discovered from the EHDB alert definitions that link them.
+    Scoped to the EHDB alerts (rules-ehdb-*.yaml, alertpolicies.json): other
+    alert-linked runbooks still name `deploy/noetl-server-rust` and are tracked
+    separately rather than silently widened into this gate."""
+    import re
+    import yaml
+    serving = None
+    for d in yaml.safe_load_all(open("ci/manifests/noetl/server-rust-embedded-sts-prod.yaml")):
+        if isinstance(d, dict) and d.get("kind") == "StatefulSet":
+            serving = d["metadata"]["name"]
+    if not serving:
+        return report("runbook-targets", 0, ["no StatefulSet in server-rust-embedded-sts-prod.yaml"])
+    linked: set[str] = set()
+    for f in tracked("ci/manifests/noetl/gmp/rules-ehdb-*.yaml", "ci/monitoring/alertpolicies.json"):
+        linked.update(re.findall(r"runbooks/[a-z0-9-]+\.md", open(f).read()))
+    if not linked:
+        return report("runbook-targets", 0, ["no EHDB alert links a runbook"])
+    pat = re.compile(r"kubectl[^\n`]*?\b(deployment|deploy|statefulset|sts)[/ ](noetl-server[a-z0-9-]*)")
+    refs, failures = 0, []
+    for rb in sorted(linked):
+        if not os.path.exists(rb):
+            failures.append(f"{rb}: linked from an EHDB alert but does not exist")
+            continue
+        for i, line in enumerate(open(rb), 1):
+            for m in pat.finditer(line):
+                refs += 1
+                kind, name = m.group(1), m.group(2)
+                if name != serving or kind not in ("statefulset", "sts"):
+                    failures.append(f"{rb}:{i}: targets {kind}/{name}; prod serves from statefulset/{serving}")
+    return report("runbook-targets", refs, failures)
+
+
 def main() -> int:
     print("noetl/ops pre-merge validation (noetl/ai-meta#375)")
     results = {
@@ -235,6 +275,7 @@ def main() -> int:
         "iap-shell": check_iap_shell(),
         "iap-labels": check_iap_labels(),
         "iap-state": check_iap_state(),
+        "runbook-targets": check_runbook_targets(),
     }
     print("\n" + "─" * 60)
     for name, ok in results.items():

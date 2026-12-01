@@ -5,19 +5,29 @@ The alerts in `ci/manifests/noetl/gmp/rules-ehdb-mirror-lag.yaml` (prod) and
 
 ## The one-line revert
 
+> **Target (noetl/ehdb#444).** The serving control plane is
+> `statefulset/noetl-server-rust-embedded`. This runbook used to say
+> `deployment/noetl-server`, which does not exist in prod, and the alert text
+> pointed at `deploy/noetl-server-rust`, which is scaled to 0/0 — so the
+> documented revert was a no-op on the workload actually serving. Check with
+> `kubectl -n noetl get sts,deploy | grep noetl-server` before acting.
+
 ```bash
-kubectl -n noetl set env deployment/noetl-server NOETL_EHDB_EVENTLOG_MIRROR_ASYNC=false
+kubectl -n noetl set env statefulset/noetl-server-rust-embedded NOETL_EHDB_EVENTLOG_MIRROR_ASYNC=false
 ```
 
 That restores the inline mirror. It costs ~8.4 s per Muno planner turn and it
 is always safe: the inline mirror is what prod ran before this change, and the
 queue drains on shutdown so the roll loses nothing.
 
-**Also set the tolerance back to 0** once the async mirror is off — a window
-with no async mirror behind it is a blind spot with no benefit:
+**Optionally set the tolerance back to 0** once the async mirror is off — a
+window with no async mirror behind it is a blind spot with no benefit. It is not
+required for correctness (the window only matters while the queue is armed), and
+the noetl/ehdb#444 stopgap on 2026-11-30 deliberately left it at 30 to change one
+variable at a time:
 
 ```bash
-kubectl -n noetl set env deployment/noetl-server NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS=0
+kubectl -n noetl set env statefulset/noetl-server-rust-embedded NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS=0
 ```
 
 ## What this changed, in one paragraph
@@ -46,6 +56,7 @@ production.
 | `NOETL_EHDB_EVENTLOG_MIRROR_ENQUEUE_TIMEOUT_MS` | `5000` | How long the emit path waits for room before delivering inline. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_DRAIN_MAX_BATCHES` | `64` | Batches coalesced per drain pass. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_FLUSH_TIMEOUT_MS` | `10000` | Shutdown flush deadline. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES` | `4` | (noetl/server, ehdb#444) Executions whose batch may retry off the drain at once. `0` = old in-place retries. |
 
 ## The two settings that must agree
 
@@ -54,7 +65,7 @@ combination: the mirror is queued and the comparator has no window, so it will
 demote the tier on its own liveness. Check both together:
 
 ```bash
-kubectl -n noetl get deployment noetl-server -o json \
+kubectl -n noetl get statefulset noetl-server-rust-embedded -o json \
   | jq -r '.spec.template.spec.containers[0].env[]
            | select(.name|test("MIRROR_ASYNC|LAG_TOLERANCE"))
            | "\(.name)=\(.value)"'
@@ -65,7 +76,7 @@ trust over the manifest (`representation-drift.md` — read the original, not th
 copy):
 
 ```bash
-kubectl -n noetl exec deploy/noetl-server -- \
+kubectl -n noetl exec statefulset/noetl-server-rust-embedded -- \
   wget -qO- 127.0.0.1:8082/metrics \
   | grep -E 'mirror_async_enabled|parity_lag_tolerance_seconds'
 ```
@@ -81,7 +92,7 @@ is healthy.
 
 1. Check whether the queue is backed up or the tier is slow:
    ```bash
-   kubectl -n noetl exec deploy/noetl-server -- wget -qO- 127.0.0.1:8082/metrics \
+   kubectl -n noetl exec statefulset/noetl-server-rust-embedded -- wget -qO- 127.0.0.1:8082/metrics \
      | grep -E 'mirror_pending_events|mirror_queue_depth|mirror_queue_total'
    ```
 2. If `pending_events` is high → the tier service is slow. Look at the writer
@@ -93,6 +104,37 @@ is healthy.
    period during which a genuinely lost event is invisible. Fix the mirror, or
    revert to inline.
 
+#### One retrying batch can hold the whole queue (noetl/ehdb#444)
+
+Prod, 2026-11-28 → 11-30: a single event whose mirrored record was 1,259,070
+bytes — over the event-log writer's 1 MiB request-frame cap — could never be
+accepted. Each attempt came back as a worker 502, which the server classifies
+as retryable, so every pass spent 8 attempts (~63 s of backoff) on it, dropped
+it, hinted the repair sweep, and the sweep re-sent it through this same queue
+two minutes later. With `..._DRAIN_CONCURRENCY=1` every other execution waited
+behind it: lag p99 > 60 s, healthy executions scored `missing_event`, and on
+the worker every attempt counted as `unavailable` and flipped reachability,
+holding `EhdbTierDemoted` open.
+
+Signature:
+
+```bash
+kubectl -n noetl logs statefulset/noetl-server-rust-embedded --since=1h \
+  | grep -E 'DROPPED|REFUSED' | grep -o 'execution_id=[0-9]*' | sort | uniq -c
+kubectl -n noetl logs deploy/noetl-worker-system-pool --since=1h \
+  | grep -c 'refusing to write'
+```
+
+One execution id repeating every ~2 min is this loop. Mitigations, least
+invasive first: `NOETL_EHDB_MIRROR_REPAIR_SWEEP=false` (stops the re-sends),
+or the one-line revert above (takes the retries off the queue). A server roll
+also clears the sweep's in-memory hint set, which by itself breaks the loop for
+an execution older than the sweep's lookback — which is why the 2026-11-30
+stopgap stopped the drops immediately. The code fixes (worker: over-cap is a
+terminal 413 refusal, not an outage; server: `oversize` is terminal and never
+re-sent by the repair, retries move to per-execution lanes, the comparator
+holds back in-flight events) are tracked on noetl/ehdb#444.
+
 ### EhdbMirrorQueueStalled
 
 Events are queued and nothing has drained for 10m.
@@ -102,7 +144,7 @@ healthy — this is why the alert watches the pending gauge instead. Check the
 relay:
 
 ```bash
-kubectl -n noetl logs deploy/noetl-server --tail=200 \
+kubectl -n noetl logs statefulset/noetl-server-rust-embedded --tail=200 \
   | grep -E 'event-log tier mirror relay failed|mirror queue'
 ```
 
@@ -151,7 +193,7 @@ uses. A failure voids every verdict it has published, including every
 `divergence_total == 0`.
 
 ```bash
-kubectl -n noetl exec deploy/noetl-server -- \
+kubectl -n noetl exec statefulset/noetl-server-rust-embedded -- \
   wget -qO- 127.0.0.1:8082/api/ehdb/parity/self-test | jq '.controls[] | select(.expected == false)'
 ```
 
