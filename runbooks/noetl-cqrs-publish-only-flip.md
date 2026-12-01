@@ -25,6 +25,16 @@ materializer-lag alerts.
 > every environment. Production is NOT flipped by landing this runbook — the
 > flip is a deliberate operator action taken against this gate.
 
+> **Target (noetl/ehdb#444).** The serving control plane is
+> `statefulset/noetl-server-rust-embedded`. Live flip and revert commands
+> in this runbook used to say `deploy/noetl-server-rust`, which is scaled
+> to 0/0 in prod — so they would have been a no-op on the workload that
+> actually serves. Check with
+> `kubectl -n noetl get sts,deploy | grep noetl-server` before acting.
+> The 2026-06-20 rollout record below is historical: those commands were
+> run against the Deployment that then served traffic, and are not the
+> procedure to copy today.
+
 ---
 
 ## ROLLOUT RECORD — 2026-06-20 (EXECUTED on prod GKE)
@@ -98,12 +108,15 @@ CREATE INDEX IF NOT EXISTS idx_event_prev_event_id ON noetl.event (execution_id,
    drain start clean; backlog 0 (gate-off → server publishes nothing, so
    the shadow is idle-healthy).
 
-**The flip (STAGE 2):**
+**The flip (STAGE 2), as executed 2026-06-20.** These targeted
+`deploy/noetl-server-rust`, which then served traffic and is now 0/0.
+Do not repeat them. Today's flip is under [The flip](#the-flip) and
+targets `statefulset/noetl-server-rust-embedded`.
 
-```bash
-kubectl --context <ctx> -n noetl set env deploy/noetl-worker-system-pool NOETL_STATE_BUILDER=offserver
-kubectl --context <ctx> -n noetl set env deploy/noetl-server-rust NOETL_EVENT_INGEST_PUBLISH_ONLY=true NOETL_STATE_BUILDER=offserver
-```
+Executed (historical):
+
+- `set env deploy/noetl-worker-system-pool NOETL_STATE_BUILDER=offserver`
+- `set env deploy/noetl-server-rust NOETL_EVENT_INGEST_PUBLISH_ONLY=true NOETL_STATE_BUILDER=offserver`
 
 Server logged `NOETL_EVENT_INGEST_PUBLISH_ONLY=ON — … materializer is the
 sole writer; the server writes zero event rows`; the system pool logged
@@ -119,13 +132,15 @@ worker `noetl_worker_materializer_acked_total` (= total rows) ⇒
 = 0` ⇒ **never-scan holds**; materializer backlog 0 throughout; zero pod
 restarts on a 90s soak.
 
-**Revert (one command set, on standby):**
+**Revert (one command set, on standby), as documented 2026-06-20.**
+Same caveat: the server target was the then-serving Deployment. Today's
+revert is under [Revert (one command)](#revert-one-command).
 
-```bash
-kubectl --context <ctx> -n noetl set env deploy/noetl-server-rust NOETL_EVENT_INGEST_PUBLISH_ONLY=false NOETL_STATE_BUILDER=server
-kubectl --context <ctx> -n noetl set env deploy/noetl-worker-system-pool NOETL_STATE_BUILDER=server
-# (the materializer may stay enabled as a harmless idempotent shadow)
-```
+Documented (historical):
+
+- `set env deploy/noetl-server-rust NOETL_EVENT_INGEST_PUBLISH_ONLY=false NOETL_STATE_BUILDER=server`
+- `set env deploy/noetl-worker-system-pool NOETL_STATE_BUILDER=server`
+- (the materializer may stay enabled as a harmless idempotent shadow)
 
 ---
 
@@ -320,9 +335,10 @@ sustained window (≥ 15–30 min under representative load).
 
 ```bash
 # Server: stop synchronous INSERTs; publish to noetl_events instead.
-kubectl --context <ctx> -n noetl set env deploy/noetl-server-rust \
+# Prod serves from statefulset/noetl-server-rust-embedded (deploy/noetl-server-rust is 0/0).
+kubectl --context <ctx> -n noetl set env statefulset/noetl-server-rust-embedded \
   NOETL_EVENT_INGEST_PUBLISH_ONLY=true
-kubectl --context <ctx> -n noetl rollout status deploy/noetl-server-rust
+kubectl --context <ctx> -n noetl rollout status statefulset/noetl-server-rust-embedded
 ```
 
 Confirm the startup log line:
@@ -346,9 +362,9 @@ Confirm the startup log line:
 If any **critical** alert fires, or the backlog climbs without draining:
 
 ```bash
-kubectl --context <ctx> -n noetl set env deploy/noetl-server-rust \
+kubectl --context <ctx> -n noetl set env statefulset/noetl-server-rust-embedded \
   NOETL_EVENT_INGEST_PUBLISH_ONLY=false
-kubectl --context <ctx> -n noetl rollout status deploy/noetl-server-rust
+kubectl --context <ctx> -n noetl rollout status statefulset/noetl-server-rust-embedded
 ```
 
 The server resumes synchronous INSERTs the moment the new pod is ready.
