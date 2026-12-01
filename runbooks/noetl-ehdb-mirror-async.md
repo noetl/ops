@@ -160,6 +160,16 @@ is a terminal 413 `refused_oversize`, not an outage, and the serve state is
 the repair, retries move to per-execution lanes, the comparator holds back
 in-flight events) shipped on 2026-11-30 and are tracked on noetl/ehdb#444.
 
+Cloud Monitoring policy: **"NoETL EHDB: event-log appends refused as oversize
+or rejected"** — ERROR / P2. It watches the worker per-append result
+`noetl_ehdb_eventlog_ops_total{operation="mirror",outcome="rejected"}` (the
+metric for a `refused_oversize` / empty-payload refusal) and the server
+counter `noetl_ehdb_eventlog_mirror_total{outcome="oversize"}`. The worker
+serve state `append_refused` is a JSON/`serve_state` label, not an
+`ops_total` outcome, so it is not queried directly; over-cap cases surface as
+`rejected`, and shed/transport cases still surface as `unavailable` on
+DEMOTED. These results stay out of the DEMOTED (P1) failure ratio on purpose.
+
 ### EhdbMirrorQueueStalled
 
 Events are queued and nothing has drained for 10m.

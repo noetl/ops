@@ -72,7 +72,10 @@ PATCHes what differs, POSTs what does not exist.
 P1 is reserved for conditions that are both sustained and stop the platform
 (tier DEMOTED, writer refusing appends, commands not reaching the bus, gateway
 auth disabled, worker pool completing nothing, tier appends failing,
-replication stalled). Mirror lag is P4 and opened-only. `check-alertpolicies.sh`
+replication stalled). Oversize or rejected event-log appends are P2: the
+event does not land, but it is a payload refusal, not a demoted tier (the
+labels are `rejected` / server `oversize`, from worker `refused_oversize` and
+serve state `append_refused`). Mirror lag is P4 and opened-only. `check-alertpolicies.sh`
 fails CI when a policy has no severity or priority.
 
 Queries aggregate `by (cluster, namespace, pod)` when the source is a single
