@@ -6,12 +6,15 @@ The alerts that page are the Cloud Monitoring policies in
 inert on prod (no Alertmanager receiver, see `ci/monitoring/README.md`), and
 `ci/manifests/noetl/vmrule-ehdb-mirror-lag.yaml` is kind. All of them point here.
 
-> **Which object is the server.** In prod the server is the **StatefulSet
-> `noetl-server-rust-embedded`** (pod `noetl-server-rust-embedded-0`, container
-> `noetl-server`). `deployment/noetl-server` is a dev manifest (`ci/manifests/dev`), not prod, and
-> `deploy/noetl-server-rust` is pinned to `replicas: 0`, so `set env` on it
-> is a silent no-op and `exec` into it fails. Every command below targets the
-> StatefulSet. Note that `set env` on a StatefulSet rolls its pod.
+> **Which object is the server (noetl/ehdb#444, ops#403).** In prod the server
+> is the **StatefulSet `noetl-server-rust-embedded`** (pod
+> `noetl-server-rust-embedded-0`, container `noetl-server`). This runbook used
+> to say `deployment/noetl-server`, which is a dev manifest (`ci/manifests/dev`),
+> not prod, and `deploy/noetl-server-rust` is pinned to `replicas: 0`, so
+> `set env` on it is a silent no-op and `exec` into it fails. Every command
+> below targets the StatefulSet. Note that `set env` on a StatefulSet rolls
+> its pod. Check with
+> `kubectl -n noetl get sts,deploy | grep noetl-server` before acting.
 
 ## The one-line revert
 
@@ -23,8 +26,11 @@ That restores the inline mirror. It costs ~8.4 s per Muno planner turn and it
 is always safe: the inline mirror is what prod ran before this change, and the
 queue drains on shutdown so the roll loses nothing.
 
-**Also set the tolerance back to 0** once the async mirror is off — a window
-with no async mirror behind it is a blind spot with no benefit:
+**Optionally set the tolerance back to 0** once the async mirror is off — a
+window with no async mirror behind it is a blind spot with no benefit. It is not
+required for correctness (the window only matters while the queue is armed), and
+the noetl/ehdb#444 stopgap on 2026-11-30 deliberately left it at 30 to change one
+variable at a time:
 
 ```bash
 kubectl -n noetl set env statefulset/noetl-server-rust-embedded NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS=0
@@ -56,6 +62,7 @@ production.
 | `NOETL_EHDB_EVENTLOG_MIRROR_ENQUEUE_TIMEOUT_MS` | `5000` | How long the emit path waits for room before delivering inline. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_DRAIN_MAX_BATCHES` | `64` | Batches coalesced per drain pass. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_FLUSH_TIMEOUT_MS` | `10000` | Shutdown flush deadline. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_LANES` | `4` | (noetl/server, ehdb#444) Executions whose batch may retry off the drain at once. `0` = old in-place retries. |
 
 ## The two settings that must agree
 
@@ -90,18 +97,22 @@ window"** — WARNING / P4, fires after **30 min** sustained, **no resolve mail*
 data integrity, the DEMOTED (P1) and divergence (P2) policies fire on their own.
 
 The measured p99 enqueue→durable lag has passed the window the comparator was
-told to allow.
-
-> ⚠ **A reading of exactly 60 means "saturated", not "60 seconds".** The
-> histogram's highest finite bucket is `le="60"` (buckets: 0.005 … 10, 30, 60,
-> +Inf), so `histogram_quantile` caps at 60 and any lag above a minute reads as
-> 60. Over 2026-11-17..30 prod p99 sat at that cap most of the time. Buckets
-> above 60 s are planned on the EHDB side
-> ([noetl/ehdb#444](https://github.com/noetl/ehdb/issues/444)); they are
-> defined in the binary, not in this repo, and the threshold (the published
-> tolerance gauge, 30 s) is not changed here. Events are aging out of the window while still queued, so they
+told to allow. Events are aging out of the window while still queued, so they
 will be reported as `missing_event` and the serve policy will demote a tier that
 is healthy.
+
+> ⚠ **Histogram buckets (shipped in noetl-server v3.165.5, noetl/ehdb#444).**
+> The lag histogram is defined in the server binary, not in this repo. Through
+> v3.165.2 the highest finite bucket was `le="60"` (0.005 … 10, 30, 60, +Inf),
+> so `histogram_quantile` capped at 60 and any lag above a minute read as
+> exactly 60 — which is why, over 2026-11-17..30, prod p99 sat at that cap most
+> of the time and the lag policy flapped around the 30 s tolerance. v3.165.5
+> added `120`, `300`, and `600`; the top finite bucket is now `le="600"`, so a
+> reading of 600 means saturated, and values between 60 s and 600 s are now
+> distinguishable. The alert threshold is still the published tolerance gauge
+> (30 s), not a hardcoded 60. The 30-minute settle and opened-only
+> notifications stay, because the historical flap was around the 30 s window,
+> not the old cap itself.
 
 1. Check whether the queue is backed up or the tier is slow:
    ```bash
@@ -116,6 +127,38 @@ is healthy.
 4. **Do not widen the window as the first move.** A wider window is a longer
    period during which a genuinely lost event is invisible. Fix the mirror, or
    revert to inline.
+
+#### One retrying batch can hold the whole queue (noetl/ehdb#444)
+
+Prod, 2026-11-28 → 11-30: a single event whose mirrored record was 1,259,070
+bytes — over the event-log writer's 1 MiB request-frame cap — could never be
+accepted. Each attempt came back as a worker 502, which the server classifies
+as retryable, so every pass spent 8 attempts (~63 s of backoff) on it, dropped
+it, hinted the repair sweep, and the sweep re-sent it through this same queue
+two minutes later. With `..._DRAIN_CONCURRENCY=1` every other execution waited
+behind it: lag p99 > 60 s, healthy executions scored `missing_event`, and on
+the worker every attempt counted as `unavailable` and flipped reachability,
+which held the DEMOTED policy (`EhdbTierDemoted`) open for those two days.
+
+Signature:
+
+```bash
+kubectl -n noetl logs statefulset/noetl-server-rust-embedded -c noetl-server --since=1h \
+  | grep -E 'DROPPED|REFUSED' | grep -o 'execution_id=[0-9]*' | sort | uniq -c
+kubectl -n noetl logs deploy/noetl-worker-system-pool --since=1h \
+  | grep -c 'refusing to write'
+```
+
+One execution id repeating every ~2 min is this loop. Mitigations, least
+invasive first: `NOETL_EHDB_MIRROR_REPAIR_SWEEP=false` (stops the re-sends),
+or the one-line revert above (takes the retries off the queue). A server roll
+also clears the sweep's in-memory hint set, which by itself breaks the loop for
+an execution older than the sweep's lookback — which is why the 2026-11-30
+stopgap stopped the drops immediately. The code fixes (worker 6.19.2: over-cap
+is a terminal 413 `refused_oversize`, not an outage, and the serve state is
+`append_refused`; server v3.165.5: `oversize` is terminal and never re-sent by
+the repair, retries move to per-execution lanes, the comparator holds back
+in-flight events) shipped on 2026-11-30 and are tracked on noetl/ehdb#444.
 
 ### EhdbMirrorQueueStalled
 

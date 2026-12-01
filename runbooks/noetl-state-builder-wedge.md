@@ -34,6 +34,12 @@ layers now defend against it:
 
 The alerts fire when those layers have NOT cleared the condition.
 
+> **Target (noetl/ehdb#444).** Server logs come from
+> `statefulset/noetl-server-rust-embedded`. This runbook used to say
+> `deploy/noetl-server-rust`, which is 0/0 in prod. Check with
+> `kubectl -n noetl get sts,deploy | grep noetl-server` before acting.
+> The system-pool Deployment name is unchanged.
+
 ## Quick triage
 
 ```bash
@@ -45,7 +51,7 @@ kubectl --context $ctx -n noetl logs deploy/noetl-worker-system-pool --tail=2000
 kubectl --context $ctx -n noetl exec deploy/noetl-worker-system-pool -- \
   wget -qO- http://localhost:9090/metrics | grep state_builder_healthy
 # server view — N=0 forever means wedged:
-kubectl --context $ctx -n noetl logs deploy/noetl-server-rust --tail=300 | grep 'applied orchestrate result commands='
+kubectl --context $ctx -n noetl logs statefulset/noetl-server-rust-embedded --tail=300 | grep 'applied orchestrate result commands='
 ```
 
 Creds-free login probe (mirrors the wedged auth drive):

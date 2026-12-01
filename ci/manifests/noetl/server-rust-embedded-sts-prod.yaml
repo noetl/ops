@@ -238,8 +238,12 @@ spec:
           value: 'true'
         - name: NOETL_ORCH_RETRIGGER_ON_CLEAR
           value: 'true'
+        # noetl/ehdb#444 stopgap, applied to prod 2026-11-30 13:20 PT by
+        # `kubectl set env` (owner-approved): inline mirror while the oversize
+        # retry loop fixes land. Revert to 'true' only after noetl/worker and
+        # noetl/server carry the #444 fixes. Tolerance deliberately left at 30.
         - name: NOETL_EHDB_EVENTLOG_MIRROR_ASYNC
-          value: 'true'
+          value: 'false'
         - name: NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS
           value: '30'
         - name: NOETL_EHDB_PROJECTION_MIRROR_SOURCE
