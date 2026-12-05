@@ -30,17 +30,24 @@
 # (2400) above that so kubelet does not SIGKILL, and the Deployment does
 # not hit ProgressDeadlineExceeded, while the pod is still draining.
 #
-# ⚠ This pool receives no work until the server's NOETL_POOL_ROUTES includes
-# a route for the ehgraph playbooks (e.g. automation/agents/ehgraph/=ehgraph-ops).
-# That server change is *not* in this manifest. Do not apply this Deployment
-# as a silent follow-on to a server apply.
+# Applying this Deployment is what activates the privileged Role: a caller
+# can pass execution_pool=ehgraph-ops on /api/execute and the server will
+# publish to this pool whether or not NOETL_POOL_ROUTES mentions it (first
+# matching prefix is only the automatic path-based route; explicit pool
+# selection wins — noetl/server src/handlers/execute.rs). Unsetting the
+# route does not idle the pool. Scale to 0 or delete this Deployment to
+# stop it taking work; let in-flight runs drain first (up to the grace
+# period). Then, if retiring the pool, delete the RoleBinding / Role /
+# ServiceAccount. Leave Namespace/ehgraph in place.
+#
+# NOETL_POOL_ROUTES (not changed here) only covers executions that do not
+# set execution_pool. A follow-up can append
+# automation/agents/ehgraph/=ehgraph-ops to the serving STS for automatic
+# routing. Gateway or server-side allowlisting of who may select this pool
+# is a separate control.
 #
 # No ledger row yet: ci/manifests/noetl/ledger/ is append-only for digests
 # observed *running in prod*. This PR does not deploy.
-#
-# Rollback: unset the ehgraph-ops entry on the server's NOETL_POOL_ROUTES
-# first, let in-flight runs drain, then delete this Deployment (and, if
-# retiring the pool, the RoleBinding / Role / ServiceAccount).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
