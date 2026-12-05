@@ -695,7 +695,9 @@ workflow:
         if source == "vertex-ai" and isinstance(meta, dict):
           usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
           meta.setdefault("ollama_response", {
-            "model": "{{ resolve_triage_backend.model }}",
+            # The resolved model is empty when Vertex applies its own default;
+            # the playbook reports the model it actually used in _meta.model.
+            "model": meta.get("model") or "{{ resolve_triage_backend.model }}",
             "backend": "vertex-ai",
             "usage": usage,
           })
@@ -708,7 +710,7 @@ workflow:
           "suggested_action": suggested_action,
           "user_message": user_message,
           "source": source,
-          "model": "{{ resolve_triage_backend.model }}",
+          "model": (meta.get("model") if isinstance(meta, dict) else None) or "{{ resolve_triage_backend.model }}",
           "_meta": meta,
           "parse_error": parse_error,
           "raw_text": text[:2000],

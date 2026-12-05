@@ -231,5 +231,95 @@ class VertexProjectAndModel(unittest.TestCase):
         self.assertEqual(payload["triage_vertex_project"], "{{ workload.triage_vertex_project }}")
 
 
+def _engine_value(template, ctx):
+    """What the NoETL template engine hands the MCP tool for one argument
+    value: a lone `{{ a.b }}` renders to text, then an empty string / "null" /
+    "None" becomes JSON null and numbers/bools keep their type
+    (orchestrate-core/src/template.rs). Enough for this playbook."""
+    m = re.fullmatch(r"\s*\{\{\s*([\w.]+)\s*\}\}\s*", template) if isinstance(template, str) else None
+    if not m:
+        return template
+    raw = ctx
+    for part in m.group(1).split("."):
+        raw = raw[part]
+    text = str(raw).strip()
+    if text in ("", "null", "None"):
+        return None
+    return raw
+
+
+def _check_arguments(schema, args):
+    """Port of server/src/handlers/mcp_server.rs check_arguments."""
+    props = schema.get("properties", {})
+    for key, value in args.items():
+        if key not in props:
+            return f"argument `{key}` is not declared in the tool's input_schema"
+        ty = props[key].get("type")
+        if isinstance(ty, str):  # the server only checks a single `type` string
+            ok = {
+                "string": isinstance(value, str),
+                "array": isinstance(value, list),
+                "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            }.get(ty, True)
+            if not ok:
+                return f"argument `{key}` must be of type `{ty}`"
+    return None
+
+
+class RenderedArgumentsPassTheMcpSchema(unittest.TestCase):
+    """The resolver deliberately emits an empty model / project. The template
+    engine renders those as JSON null, which the MCP server type-checks against
+    the tool's input_schema, so the schema has to accept them."""
+
+    def _check(self, step_name, server, path, **resolver_over):
+        resolved = _run_resolver(triage_mcp_server=server, **resolver_over)
+        step = _step(_doc(DIAG), step_name)["tool"]["arguments"]
+        ctx = {"resolve_triage_backend": resolved, "extract_failure_signal": {"summary": "x"}}
+        args = {
+            k: _engine_value(v, ctx) for k, v in step.items() if k not in ("messages", "system", "temperature")
+        }
+        args.update(messages=[{"role": "user", "content": "x"}], system="s", temperature=0.1)
+        schema = _doc(path)["metadata"]["expose"]["mcp"]["input_schema"]
+        self.assertIsNone(_check_arguments(schema, args), (server, args))
+        return args
+
+    def test_real_vertex_default_model_and_project_set(self):
+        args = self._check("vertex_triage", "mcp/vertex-ai", VERTEX, triage_vertex_project="proj-a")
+        self.assertIsNone(args["model"])
+        self.assertEqual(args["vertex_project"], "proj-a")
+
+    def test_real_vertex_missing_project_still_reaches_the_playbook(self):
+        args = self._check("vertex_triage", "mcp/vertex-ai", VERTEX)
+        self.assertIsNone(args["vertex_project"])
+        self.assertIsNone(args["model"])
+
+    def test_real_vertex_explicit_model(self):
+        args = self._check("vertex_triage", "mcp/vertex-ai", VERTEX, triage_model="gemini-2.5-pro")
+        self.assertEqual(args["model"], "gemini-2.5-pro")
+
+    def test_stub_default_model(self):
+        args = self._check("mcp_triage", "mcp/vertex-ai-stub", STUB)
+        self.assertIsNone(args["model"])
+
+    def test_the_checker_would_reject_null_for_a_plain_string_type(self):
+        self.assertIn("must be of type", _check_arguments({"properties": {"model": {"type": "string"}}}, {"model": None}))
+
+    def test_playbooks_treat_null_as_use_the_default(self):
+        vertex = (ROOT / "mcp" / "vertex-ai.yaml").read_text()
+        self.assertIn('vertex_project or os.environ.get("GOOGLE_CLOUD_PROJECT"', vertex)
+        self.assertIn("model or vertex_model", vertex)
+
+    def test_parser_reports_the_model_the_backend_actually_used(self):
+        payload = {
+            "status": "ok",
+            "content": [{"type": "text", "text": json.dumps(DIAGNOSIS)}],
+            "text": json.dumps(DIAGNOSIS),
+            "_meta": {"backend": "vertex-ai", "model": "gemini-3.8-flash", "usage": {"total_tokens": 7}},
+        }
+        r = _run_parser(_mcp_result(payload))
+        self.assertEqual(r["model"], "gemini-3.8-flash")
+        self.assertEqual(r["_meta"]["ollama_response"]["model"], "gemini-3.8-flash")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,11 +23,16 @@ metadata:
       input_schema:
         type: object
         properties:
-          model: { type: string }
+          # `model` and `vertex_project` accept null: the NoETL template
+          # renderer turns an empty `{{ expr }}` into JSON null, and the MCP
+          # server checks declared types. Callers (the triage resolver) send an
+          # empty value to mean "use the playbook default"; the playbook reads
+          # `model or vertex_model` and `vertex_project or $GOOGLE_CLOUD_PROJECT`.
+          model: { type: [string, "null"] }
           messages: { type: array }
           system: { type: string }
           temperature: { type: number }
-          vertex_project: { type: string }
+          vertex_project: { type: [string, "null"] }
           vertex_region: { type: string }
           vertex_model: { type: string }
           vertex_credential: { type: string }

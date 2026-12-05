@@ -20,7 +20,8 @@ metadata:
       input_schema:
         type: object
         properties:
-          model: { type: string }
+          # null: an empty rendered `model` becomes JSON null (see vertex-ai.yaml).
+          model: { type: [string, "null"] }
           messages: { type: array }
           system: { type: string }
           temperature: { type: number }
