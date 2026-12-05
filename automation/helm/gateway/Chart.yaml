@@ -2,5 +2,8 @@ apiVersion: v2
 name: noetl-gateway
 description: NoETL Gateway deployment
 type: application
-version: 0.1.0
+# 0.2.0 (breaking): env.authBypass now defaults to "false" and "true" needs
+# allowInsecureAuthBypass=true; env.kvAddr / env.eventFeedAddr are required;
+# NATS_URL / NATS_UPDATES_SUBJECT_PREFIX are no longer rendered.
+version: 0.2.0
 appVersion: "0.0.0"
