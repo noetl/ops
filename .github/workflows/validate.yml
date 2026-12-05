@@ -79,3 +79,6 @@ jobs:
       # manual use; it SKIPS LOUDLY without a token rather than reporting clean.
       - name: alert policies are well-formed
         run: bash ci/monitoring/check-alertpolicies.sh
+
+      - name: alert policy userLabels handling (apply + --live checker agree)
+        run: python3 ci/monitoring/test-userlabels.py
