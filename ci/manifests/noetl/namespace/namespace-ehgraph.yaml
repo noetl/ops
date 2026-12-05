@@ -1,0 +1,24 @@
+# Namespace for the ehgraph workload (STS, PVCs, Services, restore Jobs).
+#
+# Managed separately from the ehgraph-ops worker pool on purpose (Codex P1
+# on noetl/ops#416). Retiring the pool with
+#   kubectl delete -f ci/manifests/noetl/serviceaccount-worker-ehgraph-ops.yaml
+#   kubectl delete -f ci/manifests/noetl/worker-ehgraph-ops-deployment-prod.yaml
+# must not delete this namespace: that would cascade to the StatefulSets and
+# PVCs and destroy the data the pool's Role is deliberately not allowed to
+# PVC-delete.
+#
+# Apply (before the Role, which is namespaced to ehgraph):
+#   kubectl apply -f ci/manifests/noetl/namespace/namespace-ehgraph.yaml
+# The directory apply (`kubectl apply -f ci/manifests/noetl/namespace/`) used
+# by automation/setup/bootstrap.yaml will also create it, alongside `noetl`.
+#
+# Do not delete this file, and do not `kubectl delete -f` this directory, as
+# part of tearing the worker pool down.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ehgraph
+  labels:
+    name: ehgraph
+    app: ehgraph
