@@ -29,7 +29,7 @@ import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "retired-framework": 100}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -264,6 +264,42 @@ def check_runbook_targets() -> bool:
     return report("runbook-targets", refs, failures)
 
 
+RETIRED_FRAMEWORK = "framework: noetl is retired; use kind: playbook with return_result"
+
+
+def _retired_framework_lines(text: str) -> list[int]:
+    """1-based line numbers carrying a live `framework: noetl` (block or flow
+    style, optionally quoted).  YAML comment lines are ignored."""
+    import re
+    pat = re.compile(r"""(?:^|[\s{,])framework\s*:\s*["']?noetl["']?\s*(?:[,}#]|$)""")
+    return [i for i, line in enumerate(text.split("\n"), 1)
+            if not line.lstrip().startswith("#") and pat.search(line)]
+
+
+def check_retired_framework() -> bool:
+    """Product-fix plan #9.  `kind: agent` with `framework: noetl` is retired: the Rust
+    worker's agent tool only knows claude / claude-code / remote, so such a step
+    fails at dispatch.  Sub-playbook calls use `kind: playbook` with
+    `return_result: true` (and an explicit `result_step`) instead."""
+    # Positive/negative controls, so a regex regression is a red build rather
+    # than a check that silently matches nothing.
+    controls = {
+        "      framework: noetl\n": [1],
+        "  tool: { kind: agent, framework: 'noetl' }\n": [1],
+        "      # framework: noetl (retired)\n": [],
+        "      framework: noetl_v2\n": [],
+        "      framework: claude\n": [],
+    }
+    failures = [f"self-test: {s.strip()!r} -> {_retired_framework_lines(s)}, want {want}"
+                for s, want in controls.items() if _retired_framework_lines(s) != want]
+    files = tracked("automation/*.yaml", "automation/*.yml")
+    for f in files:
+        with open(f, encoding="utf-8") as fh:
+            for ln in _retired_framework_lines(fh.read()):
+                failures.append(f"{f}:{ln}: {RETIRED_FRAMEWORK}")
+    return report("retired-framework", len(files), failures)
+
+
 def main() -> int:
     print("noetl/ops pre-merge validation (noetl/ai-meta#375)")
     results = {
@@ -275,6 +311,7 @@ def main() -> int:
         "iap-labels": check_iap_labels(),
         "iap-state": check_iap_state(),
         "runbook-targets": check_runbook_targets(),
+        "retired-framework": check_retired_framework(),
     }
     print("\n" + "─" * 60)
     for name, ok in results.items():
