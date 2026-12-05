@@ -32,12 +32,14 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
     """Verbatim copy of the resolver that ships inline in
     ``automation/agents/troubleshoot/diagnose_execution.yaml``
     (step ``resolve_triage_backend``). Kept as a frozen oracle; do not
-    "improve" it. Updated deliberately, twice: for product-fix plan #3 the
+    "improve" it. Updated deliberately, three times: for product-fix plan #3 the
     retired ollama-bridge JSON-RPC URL became Ollama's native ``/api/chat``
     (called directly, transport ``ollama_chat``), and a custom server with an
     explicit endpoint is called over MCP with tool ``chat_completion``; the
     Vertex URLs and tool names then moved to the current POST /api/mcp
-    contract (the old /api/mcp/playbook/{path}/jsonrpc route is gone)."""
+    contract (the old /api/mcp/playbook/{path}/jsonrpc route is gone); and
+    last, a Vertex backend never receives the Ollama default model (empty
+    model, so the Vertex playbook applies its own default)."""
     DEFAULT_SERVER_ = "mcp/ollama"
     DEFAULT_MODEL_ = "gemma3:4b"
     DEFAULT_OLLAMA_ENDPOINT_ = "http://ollama.noetl.svc.cluster.local:11434/api/chat"
@@ -49,6 +51,8 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
 
     server = _s(triage_mcp_server) or DEFAULT_SERVER_
     model = _s(triage_model) or DEFAULT_MODEL_
+    if server in (VERTEX_STUB_SERVER_, VERTEX_AI_SERVER_) and model == DEFAULT_MODEL_:
+        model = ""
     endpoint = _s(triage_mcp_endpoint)
     tool = _s(triage_mcp_tool)
     if server == VERTEX_STUB_SERVER_:
@@ -114,6 +118,32 @@ class DefaultIsUnchanged(unittest.TestCase):
         # is indistinguishable from a broken loop.
         self.assertEqual(checked, len(servers) * len(models) * len(endpoints) * len(tools))
         print(f"\n    differential cases checked: {checked}")
+
+
+class VertexNeverGetsTheOllamaModel(unittest.TestCase):
+    def test_vertex_default_model_is_empty_not_gemma(self):
+        for server in ("mcp/vertex-ai", "mcp/vertex-ai-stub"):
+            for model in (None, "", "gemma3:4b"):
+                got = resolve_model_backend(server=server, model=model, noetl_url=NOETL_URL, env={})
+                self.assertEqual(got["model"], "", (server, model))
+
+    def test_flag_vertex_with_no_model_sends_none(self):
+        got = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "vertex"})
+        self.assertEqual(got["model"], "")
+        self.assertEqual(got["source_hint"], "vertex-ai")
+
+    def test_explicit_vertex_model_is_honoured(self):
+        got = resolve_model_backend(server="mcp/vertex-ai", model="gemini-2.5-pro", env={})
+        self.assertEqual(got["model"], "gemini-2.5-pro")
+        got = resolve_model_backend(
+            noetl_url=NOETL_URL,
+            env={"NOETL_SLM_BACKEND": "vertex", "NOETL_SLM_MODEL": "gemini-2.5-flash"},
+        )
+        self.assertEqual(got["model"], "gemini-2.5-flash")
+
+    def test_ollama_and_vllm_keep_the_default_model(self):
+        for server in ("mcp/ollama", "mcp/vllm"):
+            self.assertEqual(resolve_model_backend(server=server, env={})["model"], DEFAULT_MODEL)
 
 
 class OllamaIsCalledDirectly(unittest.TestCase):

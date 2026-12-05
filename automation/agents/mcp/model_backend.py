@@ -141,6 +141,11 @@ def resolve_model_backend(
 
     resolved_model = _s(model) or _s(env.get(ENV_MODEL)) or DEFAULT_MODEL
 
+    if resolved_server in (VERTEX_AI_SERVER, VERTEX_STUB_SERVER) and resolved_model == DEFAULT_MODEL:
+        # DEFAULT_MODEL is an Ollama tag. Vertex must never receive it; an empty
+        # model lets the Vertex playbook apply its own ``vertex_model`` default.
+        resolved_model = ""
+
     resolved_endpoint = _s(endpoint)
     resolved_tool = _s(tool)
 
