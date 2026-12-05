@@ -48,7 +48,8 @@ class DefaultModelAgreementTest(unittest.TestCase):
 
     def test_ai_os_runtime_wrapper_passes_model_through(self):
         doc = _load("ai_os", "runtime.yaml")
-        payload = doc["workflow"][0]["tool"]["payload"]
+        step = next(s for s in doc["workflow"] if s.get("step") == "dispatch_lifecycle")
+        payload = step["tool"]["payload"]
         self.assertEqual(payload["ollama"]["model"], "{{ workload.ollama.model }}")
 
     def test_mcp_ollama_default(self):
