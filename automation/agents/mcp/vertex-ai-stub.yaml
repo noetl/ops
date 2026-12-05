@@ -20,7 +20,10 @@ metadata:
       input_schema:
         type: object
         properties:
-          model: { type: string }
+          # null: an empty rendered `model` becomes JSON null. The server does
+          # not type-check a list-valued `type` (v4.1.3), so the step checks
+          # it (see vertex-ai.yaml).
+          model: { type: [string, "null"] }
           messages: { type: array }
           system: { type: string }
           temperature: { type: number }
@@ -59,7 +62,9 @@ workflow:
       code: |
         import json
 
-        model_name = str(model or "gemini-2.0-flash")
+        # The schema allows null, so the server does not type-check `model`.
+        model_ok = model is None or isinstance(model, str)
+        model_name = str((model if model_ok else "") or "gemini-2.0-flash")
         diagnosis = {
           "category": "unknown",
           "confidence": 0.63,
@@ -104,6 +109,25 @@ workflow:
           "summary": "Vertex AI stub returned a valid canned diagnosis.",
           "text": json.dumps(diagnosis, separators=(",", ":")),
         }
+        if not model_ok:
+          error = {
+            "category": "bad_request",
+            "confidence": 1.0,
+            "root_cause": "mcp/vertex-ai-stub: model must be a string or null.",
+            "suggested_action": "Pass a string (or omit the argument to use the playbook default).",
+            "user_message": "Vertex AI stub request has an invalid argument type.",
+            "source": "vertex-stub",
+          }
+          meta = {"backend": "vertex-ai-stub", "model": model_name, "usage": {}, "error": "invalid_argument_type"}
+          result = {
+            "status": "error",
+            "content": [{"type": "text", "text": json.dumps(error, separators=(",", ":"))}],
+            "isError": True,
+            "_meta": meta,
+            "data": {"diagnosis": error, "_meta": meta},
+            "summary": error["user_message"],
+            "text": json.dumps(error, separators=(",", ":")),
+          }
       args:
         model: "{{ workload.model }}"
         messages: "{{ workload.messages }}"

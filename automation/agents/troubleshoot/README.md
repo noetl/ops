@@ -47,6 +47,7 @@ fetch_events ──→ extract_failure_signal ──→ ollama_triage
 | `triage_mcp_server`    | `mcp/ollama`                                       | catalog path of the triage MCP backend |
 | `triage_mcp_endpoint`  | Ollama: `http://ollama.noetl.svc.cluster.local:11434/api/chat` | Ollama `/api/chat` URL, or the MCP endpoint of a non-Ollama backend |
 | `triage_mcp_tool`      | `chat_completion` (MCP backends)                   | MCP tool name on a non-Ollama backend  |
+| `triage_vertex_project`| `""` (falls back to the worker's `GOOGLE_CLOUD_PROJECT`) | GCP project for `mcp/vertex-ai` only |
 | `confidence_threshold` | `0.7`                                              | escalate when local confidence < this  |
 | `escalate_to`          | `openai`                                           | `openai` / `claude` / `none`           |
 | `openai_credential`    | `openai_token`                                     | keychain entry for OpenAI API key      |
@@ -55,7 +56,8 @@ fetch_events ──→ extract_failure_signal ──→ ollama_triage
 Migration history: workload backend knobs were simplified in v2.36.0
 after noetl#418 made canonical `triage_*` forwarding generic. Use
 `triage_model` and `triage_mcp_server` for both local Ollama and cloud
-MCP backends.
+MCP backends; the real Vertex backend (`mcp/vertex-ai`) also takes
+`triage_vertex_project` (see "Prerequisites" below).
 
 ## Output shape
 
@@ -130,9 +132,20 @@ URL — that route was removed.
   step `ollama_triage` POSTs to Ollama's native `/api/chat`
   (`http://ollama.noetl.svc.cluster.local:11434/api/chat` by default). No MCP
   hop and no catalog registration is needed for it.
-- Non-Ollama backends (`mcp/vertex-ai`, `mcp/vertex-ai-stub`, or a custom
-  server with an explicit `triage_mcp_endpoint`) go through step `mcp_triage`
-  (`kind: mcp`), which needs the `kind: mcp` tool enabled on the worker.
+- Non-Ollama backends go through `kind: mcp` steps, which need the `kind: mcp`
+  tool enabled on the worker: `mcp/vertex-ai` through step `vertex_triage`, and
+  `mcp/vertex-ai-stub` or a custom server with an explicit
+  `triage_mcp_endpoint` through step `mcp_triage`.
+- Vertex project and model. `vertex_triage` sends `vertex_project` from
+  `triage_vertex_project` (workload, also forwarded by `runtime.yaml`), else the
+  worker's `GOOGLE_CLOUD_PROJECT`; with neither, the Vertex playbook returns its
+  explicit "missing vertex project" diagnosis. The Ollama default
+  `triage_model: gemma3:4b` is never sent to Vertex (the model is left empty so
+  the Vertex playbook uses its own `vertex_model`); set `triage_model` to a
+  Gemini model to override. An explicit `triage_model: gemma3:4b` on a Vertex
+  backend is treated the same as the default (blanked), since it is never a
+  valid Vertex model. Setting `GOOGLE_CLOUD_PROJECT` on the worker needs
+  a deployment change outside this repo; the workload field does not.
 - An Ollama server in the cluster: `automation/agents/ai_os/lifecycle/deploy.yaml`
   deploys it with kubectl.
 - The old ollama-bridge JSON-RPC sidecar (`ollama-bridge:8765/jsonrpc`, tool

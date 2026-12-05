@@ -23,11 +23,19 @@ metadata:
       input_schema:
         type: object
         properties:
-          model: { type: string }
+          # `model` and `vertex_project` accept null: the NoETL template
+          # renderer turns an empty `{{ expr }}` into JSON null, and callers
+          # (the triage resolver) send an empty value to mean "use the playbook
+          # default" (`model or vertex_model`, `vertex_project or
+          # $GOOGLE_CLOUD_PROJECT`). The MCP server only type-checks a single
+          # string `type`; a list-valued `type` is not checked server-side
+          # (v4.1.3), and a plain `string` would reject null. Type safety for
+          # these two fields is therefore enforced in vertex_generate_content.
+          model: { type: [string, "null"] }
           messages: { type: array }
           system: { type: string }
           temperature: { type: number }
-          vertex_project: { type: string }
+          vertex_project: { type: [string, "null"] }
           vertex_region: { type: string }
           vertex_model: { type: string }
           vertex_credential: { type: string }
@@ -277,12 +285,37 @@ workflow:
           "_extract_text": _extract_text,
         })
 
-        project = str(vertex_project or os.environ.get("GOOGLE_CLOUD_PROJECT", "") or "").strip()
+        # The schema allows null for these, so the server does not type-check
+        # them (see input_schema): only a string or null is accepted here.
+        bad_args = [
+          name for name, value in (("model", model), ("vertex_project", vertex_project))
+          if value is not None and not isinstance(value, str)
+        ]
+        project = str((vertex_project if isinstance(vertex_project, str) else "") or os.environ.get("GOOGLE_CLOUD_PROJECT", "") or "").strip()
         region = str(vertex_region or "us-central1").strip()
-        model_name = str(model or vertex_model or "gemini-2.5-flash").strip()
+        model_name = str((model if isinstance(model, str) else "") or vertex_model or "gemini-2.5-flash").strip()
         service_account = str(vertex_credential or "").strip()
 
-        if not project:
+        if bad_args:
+          error = {
+            "category": "bad_request",
+            "confidence": 1.0,
+            "root_cause": "mcp/vertex-ai: " + ", ".join(bad_args) + " must be a string or null.",
+            "suggested_action": "Pass a string (or omit the argument to use the playbook default).",
+            "user_message": "Vertex AI request has an invalid argument type.",
+            "source": "vertex-ai",
+          }
+          meta = {"backend": "vertex-ai", "model": model_name, "usage": {}, "error": "invalid_argument_type"}
+          result = {
+            "status": "error",
+            "content": [{"type": "text", "text": json.dumps(error, separators=(",", ":"))}],
+            "isError": True,
+            "_meta": meta,
+            "data": {"diagnosis": error, "_meta": meta},
+            "summary": error["user_message"],
+            "text": json.dumps(error, separators=(",", ":")),
+          }
+        elif not project:
           error = {
             "category": "bad_request",
             "confidence": 1.0,
