@@ -25,11 +25,12 @@ would get this gate switched off.  They are validated by `helm lint` instead,
 which understands the templating.
 """
 from __future__ import annotations
+import math
 import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "retry-blocks": 100}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -264,6 +265,187 @@ def check_runbook_targets() -> bool:
     return report("runbook-targets", refs, failures)
 
 
+# Tool-level `retry:` contract (product-fix plan #8).  Mirrors the noetl
+# server's registration check (catalog `tool_retry_findings`, errors only),
+# which is itself aligned key for key with the noetl-tools parser
+# (`RetryConfig::from_value`).  Since the tools engine now really retries, a
+# block the parser refuses fails the playbook at register/run time; catch it
+# here before merge instead.
+RETRY_ALLOWED_KEYS = (
+    "max_retries", "max_attempts",
+    "initial_delay_ms", "initial_delay", "backoff_seconds", "backoff",
+    "max_delay_ms", "max_delay",
+    "backoff_multiplier", "retry_on_status", "retry_on",
+)
+# Keys the parser names explicitly as unsupported (policy rules do this).
+RETRY_POLICY_ONLY_KEYS = frozenset({"retry_when", "stop_when"})
+RETRY_BACKOFF_MODES = frozenset({"exponential", "linear", "fixed", "constant"})
+# `connection` / `connection_error` are aliases for http, io and database.
+RETRY_ON_CATEGORIES = (
+    "timeout", "http", "database", "io", "process", "execution",
+    "connection", "connection_error",
+)
+# Kinds that start a child execution: a retry there would start another child
+# playbook/agent run, so the server refuses it.
+RETRY_FORBIDDEN_KINDS = frozenset({"playbook", "playbooks", "agent"})
+
+
+def _is_template(v) -> bool:
+    return isinstance(v, str) and "{{" in v
+
+
+def _retry_f64(v):
+    """A finite, non-negative number; numeric strings count (tools `as_f64`)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        n = float(v)
+    elif isinstance(v, str):
+        try:
+            n = float(v.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return n if math.isfinite(n) and n >= 0 else None
+
+
+def _retry_u64(v):
+    """A non-negative integer; integral floats and numeric strings count."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        return v if v >= 0 else None
+    n = _retry_f64(v)
+    return int(n) if n is not None and n == int(n) else None
+
+
+def _retry_list(v) -> list:
+    return v if isinstance(v, list) else [v]
+
+
+def _backoff_strategy(v) -> bool:
+    return isinstance(v, str) and v.strip().lower() in RETRY_BACKOFF_MODES
+
+
+def _retry_value_problem(key: str, v):
+    """Type-check one retry value; None when acceptable (templates always are)."""
+    if _is_template(v):
+        return None
+    if key in ("max_retries", "max_attempts", "initial_delay_ms", "max_delay_ms"):
+        return None if _retry_u64(v) is not None else "must be a non-negative integer"
+    if key in ("initial_delay", "backoff_seconds", "max_delay"):
+        return None if _retry_f64(v) is not None else "must be a non-negative number"
+    if key == "backoff_multiplier":
+        n = _retry_f64(v)
+        return None if n is not None and n >= 1 else "must be a number >= 1"
+    if key == "backoff":
+        if _backoff_strategy(v) or _retry_f64(v) is not None:
+            return None
+        return "must be a number of seconds or one of exponential, linear, fixed"
+    if key == "retry_on_status":
+        for i in _retry_list(v):
+            code = None if _is_template(i) else _retry_u64(i)
+            if not _is_template(i) and not (code is not None and 100 <= code <= 599):
+                return "entries must be HTTP status codes (100-599)"
+        return None
+    if key == "retry_on":
+        for i in _retry_list(v):
+            if _is_template(i):
+                continue
+            if not isinstance(i, str):
+                return "entries must be strings"
+            c = i.strip().lower()
+            if c not in RETRY_ON_CATEGORIES:
+                return f"has unknown category '{c}'; expected one of {', '.join(RETRY_ON_CATEGORIES)}"
+    return None
+
+
+def _retry_slot(key: str, v):
+    """Which mutually exclusive setting `key` fills (tools `claim`).  A
+    strategy-name or templated `backoff` does not set the delay."""
+    if key in ("max_retries", "max_attempts"):
+        return "retry count"
+    if key in ("initial_delay_ms", "initial_delay", "backoff_seconds"):
+        return "initial delay"
+    if key == "backoff" and not _backoff_strategy(v) and not _is_template(v):
+        return "initial delay"
+    if key in ("max_delay_ms", "max_delay"):
+        return "max delay"
+    return None
+
+
+def retry_block_errors(kind, retry) -> list[str]:
+    """Problems with one tool-level `retry:` value on a tool of `kind`.
+    `retry: null` means no retry and is clean."""
+    if retry is None:
+        return []
+    errs = []
+    if isinstance(kind, str) and kind.lower() in RETRY_FORBIDDEN_KINDS:
+        errs.append(f"retry is not allowed on kind '{kind}' (it would re-start a child execution)")
+    if isinstance(retry, dict):
+        slots: dict[str, str] = {}
+        for k, v in retry.items():
+            key = str(k)
+            if key in RETRY_POLICY_ONLY_KEYS:
+                errs.append(f"retry.{key} is not supported on a tool retry: block; "
+                            "use a policy rule (spec.policy.rules with then: do: retry)")
+                continue
+            if key not in RETRY_ALLOWED_KEYS:
+                errs.append(f"unknown retry key '{key}'; allowed: {', '.join(RETRY_ALLOWED_KEYS)}")
+                continue
+            problem = _retry_value_problem(key, v)
+            if problem:
+                errs.append(f"retry.{key} {problem}")
+            slot = _retry_slot(key, v)
+            if slot is None:
+                continue
+            if slot in slots:
+                hint = " (max_attempts = total runs = max_retries + 1)" if slot == "retry count" else ""
+                errs.append(f"retry keys '{slots[slot]}' and '{key}' both set the {slot}; use only one{hint}")
+            else:
+                slots[slot] = key
+    elif _is_template(retry):
+        pass  # only known after rendering on the worker
+    elif isinstance(retry, (bool, int, float)):
+        errs.append(f"retry: {retry!r} is not supported; write a mapping, e.g. "
+                    "retry: {max_attempts: 3} (total runs) or retry: {max_retries: 2}; "
+                    "omit retry: for none")
+    else:
+        errs.append(f"retry must be a mapping, got {type(retry).__name__}")
+    return errs
+
+
+def find_tool_retry_blocks(node, path: str = "$"):
+    """Yield (path, kind, retry) for every mapping that carries both `kind`
+    and `retry` -- a tool definition, wherever it is nested (step `tool:`,
+    tool lists, loop bodies).  Policy rules (`do: retry`) have `retry` as a
+    value, not a key, so they are never matched."""
+    if isinstance(node, dict):
+        if "retry" in node and "kind" in node:
+            yield f"{path}.retry", node.get("kind"), node["retry"]
+        for k, v in node.items():
+            yield from find_tool_retry_blocks(v, f"{path}.{k}")
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from find_tool_retry_blocks(v, f"{path}[{i}]")
+
+
+def check_retry_blocks() -> bool:
+    import yaml
+    files = tracked("automation/*.yaml", "automation/**/*.yaml", "automation/*.yml", "automation/**/*.yml")
+    blocks, failures = 0, []
+    for f in files:
+        try:
+            docs = list(yaml.safe_load_all(open(f, encoding="utf-8")))
+        except yaml.YAMLError:
+            continue  # the yaml check reports parse errors
+        for d in docs:
+            for where, kind, retry in find_tool_retry_blocks(d):
+                blocks += 1
+                failures.extend(f"{f}: {where} (kind {kind}): {e}" for e in retry_block_errors(kind, retry))
+    print(f"   ({blocks} tool-level retry: blocks found)")
+    return report("retry-blocks", len(files), failures)
+
+
 def main() -> int:
     print("noetl/ops pre-merge validation (noetl/ai-meta#375)")
     results = {
@@ -275,6 +457,7 @@ def main() -> int:
         "iap-labels": check_iap_labels(),
         "iap-state": check_iap_state(),
         "runbook-targets": check_runbook_targets(),
+        "retry-blocks": check_retry_blocks(),
     }
     print("\n" + "─" * 60)
     for name, ok in results.items():

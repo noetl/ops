@@ -118,6 +118,8 @@ workflow:
       kind: http
       method: GET
       url: "{{ workload.noetl_url }}/api/executions/{{ workload.execution_id }}?include_events=true&page_size=200"
+      # Retry audit (product-fix plan #8): read-only GET, so the now-real
+      # tool-level retry is safe. max_attempts = total tries (3 = 1 + 2 retries).
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
@@ -536,6 +538,10 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so a retry costs at
+      # most one extra ~1k-token call. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried); max_attempts = total tries.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
@@ -643,6 +649,10 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so a retry costs at
+      # most one extra ~1k-token call. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried); max_attempts = total tries.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
