@@ -76,10 +76,6 @@ workload:
   triage_mcp_server: "mcp/ollama"
   triage_mcp_endpoint: ""
   triage_mcp_tool: ""
-  # Only read when triage_mcp_server is mcp/vertex-ai. Empty falls back to the
-  # worker's GOOGLE_CLOUD_PROJECT / the playbook's default region.
-  triage_vertex_project: ""
-  triage_vertex_region: ""
 
   # Escalation knobs.
   # confidence_threshold: skip escalation when Ollama returns >= this.
@@ -278,8 +274,6 @@ workflow:
           "endpoint": endpoint,
           "tool": tool,
           "model": model,
-          "vertex_project": _s(triage_vertex_project),
-          "vertex_region": _s(triage_vertex_region),
           "source_hint": (
             "vertex-stub"
             if server == VERTEX_STUB_SERVER
@@ -293,8 +287,6 @@ workflow:
         triage_model: "{{ workload.triage_model }}"
         triage_mcp_endpoint: "{{ workload.triage_mcp_endpoint }}"
         triage_mcp_tool: "{{ workload.triage_mcp_tool }}"
-        triage_vertex_project: "{{ workload.triage_vertex_project }}"
-        triage_vertex_region: "{{ workload.triage_vertex_region }}"
         noetl_url: "{{ workload.noetl_url }}"
     next:
       arcs:
@@ -313,9 +305,6 @@ workflow:
       arguments:
         model: "{{ resolve_triage_backend.model }}"
         temperature: 0.1
-        # Read by mcp/vertex-ai only; the other backends ignore them.
-        vertex_project: "{{ resolve_triage_backend.vertex_project }}"
-        vertex_region: "{{ resolve_triage_backend.vertex_region }}"
         # We ask for strict JSON output. Small models sometimes wrap it
         # in markdown fences or prose — the parser below strips both.
         system: |

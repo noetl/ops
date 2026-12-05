@@ -113,14 +113,19 @@ class BackendsAreCallableThroughApiMcp(unittest.TestCase):
             start = _step(doc, "start")
             self.assertEqual(start["next"]["arcs"][0]["step"], names[1], path.name)
 
-    def test_the_resolver_forwards_project_and_region(self):
-        step = _step(_doc(DIAG), "ollama_triage")
-        args = step["tool"]["arguments"]
-        self.assertEqual(args["vertex_project"], "{{ resolve_triage_backend.vertex_project }}")
-        self.assertEqual(args["vertex_region"], "{{ resolve_triage_backend.vertex_region }}")
-        wl = _doc(DIAG)["workload"]
-        self.assertIn("triage_vertex_project", wl)
-        self.assertIn("triage_vertex_region", wl)
+    def test_every_backend_gets_exactly_the_arguments_its_schema_declares(self):
+        """The server rejects undeclared tool arguments, and Ollama's request
+        must stay as it was. The Vertex project comes from the playbook's
+        workload or the worker's GOOGLE_CLOUD_PROJECT, not from this caller."""
+        sent = set(_step(_doc(DIAG), "ollama_triage")["tool"]["arguments"])
+        self.assertEqual(sent, {"model", "temperature", "system", "messages"})
+        for path in (VERTEX, STUB):
+            declared = set(_doc(path)["metadata"]["expose"]["mcp"]["input_schema"]["properties"])
+            self.assertLessEqual(sent, declared, path.name)
+
+    def test_vertex_region_default_is_not_overridden_by_the_caller(self):
+        self.assertEqual(_doc(VERTEX)["workload"]["vertex_region"], "global")
+        self.assertNotIn("vertex_region", _step(_doc(DIAG), "ollama_triage")["tool"]["arguments"])
 
 
 if __name__ == "__main__":
