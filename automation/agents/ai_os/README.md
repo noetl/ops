@@ -35,10 +35,11 @@ $ noetl run automation/agents/ai_os/lifecycle/deploy --runtime distributed --jso
   wait_ollama_ready         → kubectl wait --for=condition=ready
         │
         ▼
-  pull_model                → ollama pull gemma2:2b (skip if present)
+  pull_model                → ollama pull gemma3:4b (skip if present)
         │
         ▼
   verify_reachability       → kubectl exec <ollama pod> -- ollama list
+                              (+ one-shot `ollama run` if ollama.smoke_chat)
         │
         ▼
   end
@@ -68,9 +69,37 @@ noetl run automation/agents/ai_os/lifecycle/status \
   --runtime distributed --json
 ```
 
-After deploy completes, the spike e2e smoke should run GREEN with a
-real diagnosis attached (see
-`ai-meta/playbooks/ai_os_spike_e2e_smoke.md`).
+`verify_reachability` is the post-deploy smoke: it fails unless
+`ollama list` inside the Ollama pod lists `ollama.model`. To also run a
+one-shot generation against the model in the same step:
+
+```bash
+noetl run automation/agents/ai_os/lifecycle/deploy \
+  --runtime distributed \
+  --payload '{"ollama":{"smoke_chat":true}}' \
+  --json
+```
+
+### Verify `/api/chat` by hand
+
+Agents call Ollama's native `/api/chat`; this hits the same endpoint
+from your terminal:
+
+```bash
+kubectl -n noetl port-forward svc/ollama 11434:11434 &
+curl -s http://localhost:11434/api/chat -d '{
+  "model": "gemma3:4b",
+  "stream": false,
+  "messages": [{"role": "user", "content": "Reply with OK."}]
+}' | jq -r '.message.content'
+```
+
+A reply proves the model is pulled and serving. A
+`model "..." not found` error means the pulled model and the callers'
+model differ (see "Default model" below).
+
+The spike e2e fixture `tests/spike/spike_e2e_test` lives in the e2e repo
+and is currently quarantined (known-skip), so it is not a post-deploy check.
 
 ## Tear it down
 
@@ -97,11 +126,30 @@ also drop the PVC.
 | `ollama.storage_class`            | `""` (cluster default)          | StorageClass for the PVC                  |
 | `ollama.service_name`             | `ollama`                        | Service name (matches mcp/ollama default) |
 | `ollama.service_port`             | `11434`                         | Service port                              |
-| `ollama.model`                    | `gemma2:2b`                     | Model to pre-pull (empty to skip)         |
+| `ollama.model`                    | `gemma3:4b`                     | Model to pre-pull (empty to skip)         |
+| `ollama.smoke_chat`               | `false`                         | Also run a one-shot generation in smoke   |
 | `ollama.cpu_request` / `_limit`   | `500m` / `2`                    | CPU resources                             |
-| `ollama.memory_request` / `_limit`| `2Gi` / `4Gi`                   | Memory resources                          |
+| `ollama.memory_request` / `_limit`| `3Gi` / `5Gi`                   | Memory resources                          |
 | `ollama.ready_timeout_seconds`    | `300`                           | wait timeout for pod readiness            |
 | `expected_kube_context`           | `kind-noetl`                    | Local-terminal context guard              |
+
+### `runtime` (terminal wrapper)
+
+| Path                    | Default      | What it controls                                  |
+|-------------------------|--------------|---------------------------------------------------|
+| `verb`                  | `status`     | `deploy` / `undeploy` / `status`                  |
+| `namespace`             | `noetl`      | passed through to the lifecycle playbook          |
+| `expected_kube_context` | `kind-noetl` | passed through to the lifecycle playbook          |
+| `ollama.model`          | `gemma3:4b`  | passed through; overrides `lifecycle/deploy`'s    |
+
+### Default model
+
+`gemma3:4b` is the single default: `lifecycle/deploy`, the `runtime`
+wrapper, `mcp/ollama`, troubleshoot (`triage_model`), travel
+(`ollama_model`) and `mcp/model_backend.py` (`DEFAULT_MODEL`) all use
+it, so the model deploy pulls is the one the callers request.
+`automation/agents/mcp/test_default_model.py` fails if they drift. To
+change it, change all of them together.
 
 ### `lifecycle/undeploy`
 
@@ -134,7 +182,6 @@ completes successfully.
 
 ## See also
 
-- [Spike e2e smoke runbook](../../../../ai-meta/playbooks/ai_os_spike_e2e_smoke.md)
 - [Self-troubleshoot agent](../troubleshoot/README.md)
 - [NoETL-as-AI-OS architecture spike](../../../../ai-meta/sync/issues/2026-05-03-noetl-as-ai-os-architecture-spike.md)
 

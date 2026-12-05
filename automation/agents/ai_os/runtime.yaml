@@ -45,7 +45,10 @@ workload:
   namespace: noetl
   expected_kube_context: "kind-noetl"
   ollama:
-    model: "gemma2:2b"
+    # Must match the model the direct Ollama callers default to
+    # (mcp/ollama, troubleshoot, travel, model_backend.DEFAULT_MODEL) and
+    # lifecycle/deploy's default; mcp/test_default_model.py checks this.
+    model: "gemma3:4b"
 
 workflow:
   - step: dispatch_lifecycle

@@ -8,19 +8,23 @@ metadata:
 
     1. **Ollama backend** — Deployment + Service + PVC in the noetl
        namespace. Single replica, no GPU pinning by default
-       (gemma2:2b runs fine on commodity CPU at ~200ms inference).
-    2. **Pull gemma2:2b** (or whichever model is configured) into the
-       Ollama pod's model store.
-    3. **Smoke test** — `ollama list` inside the Ollama pod.
+       (gemma3:4b runs on commodity CPU; see the memory limits below).
+    2. **Pull gemma3:4b** (or whichever model is configured) into the
+       Ollama pod's model store. gemma3:4b is the model the direct
+       Ollama callers (mcp/ollama, troubleshoot, travel) request by
+       default, so keep the two in step.
+    3. **Smoke test** — `ollama list` inside the Ollama pod must list the
+       configured model. With `ollama.smoke_chat: true` it also runs a
+       one-shot generation against that model inside the pod.
 
     kubectl is the only owner of the Ollama resources; nothing here
     uses Helm. Agents call Ollama's native `/api/chat` through the
     automation/agents/mcp/ollama playbook. The old ollama-bridge
     sidecar (Helm `ollamaBridge.enabled`) is retired (product-fix plan #3).
 
-    After this completes, ``noetl run tests/spike/spike_e2e_test``
-    should run GREEN with a real diagnosis attached via Gap 4.1 +
-    the troubleshoot agent + the cheap-first Ollama path.
+    The smoke step above is the post-deploy verification. To exercise
+    `/api/chat` by hand afterwards, see "Verify /api/chat by hand" in
+    automation/agents/ai_os/README.md.
 
     **Idempotent**: re-running is safe. ``kubectl apply`` reconciles
     the manifests and the model-pull step skips if the model is
@@ -69,7 +73,14 @@ workload:
     service_port: 11434
     # Model to pre-pull after the pod is ready. Set to empty string
     # to skip the pull step (operator pulls models out-of-band).
+    # Must match the direct callers' default (mcp/ollama, troubleshoot,
+    # travel, model_backend.DEFAULT_MODEL) and the ai_os runtime wrapper;
+    # automation/agents/mcp/test_default_model.py checks this.
     model: "gemma3:4b"
+    # When true, the smoke step also runs a one-shot generation
+    # (`ollama run <model> <prompt>`) inside the pod. Off by default:
+    # the first load of the model on CPU can take a minute.
+    smoke_chat: false
     # Resource requests / limits. gemma3:4b needs just over 4Gi while
     # loading on CPU in Ollama, so leave enough headroom above the
     # model's reported requirement.
@@ -336,13 +347,34 @@ workflow:
           fi
 
           echo "OK: Ollama is serving"
+
+          # Optional one-shot generation. The ollama/ollama image ships
+          # no curl/wget, so use the CLI, which goes through the server.
+          SMOKE_CHAT='{{ workload.ollama.smoke_chat }}'
+          case "$SMOKE_CHAT" in
+            true|True|TRUE|1|yes)
+              if [ -z "$MODEL" ]; then
+                echo "INFO: smoke_chat requested but workload.ollama.model is empty; skipping"
+              else
+                echo "Running a one-shot generation with $MODEL..."
+                REPLY=$(kubectl -n "$NAMESPACE" exec "$POD" -- \
+                  ollama run "$MODEL" "Reply with the single word OK.")
+                if [ -z "$(printf '%s' "$REPLY" | tr -d '[:space:]')" ]; then
+                  echo "ERROR: $MODEL returned an empty reply"
+                  exit 1
+                fi
+                echo "OK: $MODEL replied: $REPLY"
+              fi
+              ;;
+          esac
+
           echo
           echo "AI-OS deployment complete. Agents reach Ollama through the"
           echo "automation/agents/mcp/ollama playbook, which calls"
           echo "  http://${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local:${SERVICE_PORT}/api/chat"
-          echo "The spike e2e smoke should now run GREEN with a real"
-          echo "diagnosis attached. Try:"
-          echo "  noetl run tests/spike/spike_e2e_test --runtime distributed --json"
+          echo "To check /api/chat by hand:"
+          echo "  kubectl -n ${NAMESPACE} port-forward svc/${SERVICE_NAME} ${SERVICE_PORT}:${SERVICE_PORT}"
+          echo "  curl -s http://localhost:${SERVICE_PORT}/api/chat -d '{\"model\":\"${MODEL}\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}]}'"
     next:
       arcs:
         - step: end
