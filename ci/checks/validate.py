@@ -29,7 +29,7 @@ import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "server-playbooks": 7}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "server-playbooks": 6}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -278,12 +278,16 @@ def _has_key(node, key: str) -> bool:
 def server_playbook_failures(path: str, doc) -> list[str]:
     """Rules for a playbook that runs on the NoETL server: the orchestrator
     starts at a workflow step named `start`, the worker shell tool only takes
-    `command:` (not `cmds:`), and every arc must point at a step that exists."""
+    `command:` (not `cmds:`), every arc must point at a step that exists, and
+    it must not declare the local executor profile."""
     if not isinstance(doc, dict):
         return [f"{path}: not a playbook mapping"]
     steps = [s for s in (doc.get("workflow") or []) if isinstance(s, dict)]
     names = {s.get("step") for s in steps}
     failures = []
+    executor = doc.get("executor")
+    if isinstance(executor, dict) and executor.get("profile") == "local":
+        failures.append(f"{path}: declares `executor.profile: local` but is listed as server-run")
     if "start" not in names:
         failures.append(f"{path}: no workflow step named `start` (the server orchestrator requires it)")
     if _has_key(doc, "cmds"):
@@ -296,7 +300,7 @@ def server_playbook_failures(path: str, doc) -> list[str]:
 
 
 def check_server_playbooks() -> bool:
-    """noetl/ops#11.  Server-run playbooks are listed in
+    """product-fix plan #11.  Server-run playbooks are listed in
     ci/checks/server_playbooks.txt (whether a playbook runs on the server is a
     deployment decision, not something the YAML says).  A listed playbook that
     lacks a `start` step fails at submit time on the server, which is how the

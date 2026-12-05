@@ -61,6 +61,9 @@ The lifecycle playbooks are `profile: local`: they shell out to `kubectl`
 and `helm` with the operator's kube context, so run them with
 `--runtime local` from a terminal, not on the server (`--runtime
 distributed`). Progress streams to the terminal as each step runs.
+The `runtime.yaml` wrapper is `profile: local` too (it dispatches these
+lifecycle playbooks), so it is deliberately not in
+`ci/checks/server_playbooks.txt`.
 
 ```bash
 # Deploy

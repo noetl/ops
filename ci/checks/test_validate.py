@@ -1,4 +1,4 @@
-"""Unit tests for the server-playbook rule in validate.py (noetl/ops#11).
+"""Unit tests for the server-playbook rule in validate.py (product-fix plan #11).
 
 Run from the repo root:  python3 -m unittest ci/checks/test_validate.py
 """
@@ -42,6 +42,14 @@ class ServerPlaybookRules(unittest.TestCase):
         out = server_playbook_failures("p.yaml", playbook(START, work, END))
         self.assertEqual(len(out), 1)
         self.assertIn("nope", out[0])
+
+    def test_local_profile(self):
+        work = {"step": "work", "tool": {"kind": "noop"}, "next": {"arcs": [{"step": "end"}]}}
+        doc = playbook(START, work, END)
+        doc["executor"] = {"profile": "local", "version": "noetl-runtime/1"}
+        out = server_playbook_failures("p.yaml", doc)
+        self.assertEqual(len(out), 1)
+        self.assertIn("profile: local", out[0])
 
 
 if __name__ == "__main__":

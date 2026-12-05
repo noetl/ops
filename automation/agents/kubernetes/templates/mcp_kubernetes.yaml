@@ -17,11 +17,15 @@ metadata:
        lifecycle playbooks are `profile: local` and use the operator's
        kube context):
          noetl run automation/agents/kubernetes/lifecycle/deploy --runtime local
-    3. Run automation/agents/kubernetes/lifecycle/discover the same way
-       to refresh the tool list once the server is healthy.
+    3. Optionally run automation/agents/kubernetes/lifecycle/discover
+       the same way once the server is healthy. It only returns the
+       server's tools/list data and a diff against spec.tools; it does
+       NOT update the catalog. To publish the tools, copy them into
+       spec.tools and re-register this resource (step 1).
     4. The GUI's terminal-prompt and the friendly Run dialog can now
-       invoke any of the runtime agent's commands (status, pods,
-       namespaces, etc.) and lifecycle verbs.
+       invoke the runtime agent's commands (status, pods, namespaces,
+       etc.). Lifecycle verbs (deploy, undeploy, restart, discover, ...)
+       are not run from the GUI; run them from a terminal as above.
 
   tags:
     - kubernetes

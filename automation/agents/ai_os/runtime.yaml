@@ -51,7 +51,7 @@ workload:
 
 workflow:
   - step: start
-    desc: Entry point — the server orchestrator requires a step named `start`; routes to dispatch_lifecycle
+    desc: Entry point, routes to dispatch_lifecycle. A `start` step keeps the playbook server-submittable, but it runs locally today and is not in ci/checks/server_playbooks.txt
     tool:
       kind: noop
     next:
