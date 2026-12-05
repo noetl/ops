@@ -96,6 +96,12 @@ class RetryBlockRejected(unittest.TestCase):
             self.assertRejected({key: 10**400}, "non-negative integer")
         self.assertRejected({"retry_on_status": [1e100]}, "HTTP status codes")
 
+    def test_oversized_seconds_fields_are_findings_not_crashes(self):
+        for key in ("backoff", "backoff_seconds", "initial_delay", "max_delay"):
+            self.assertRejected({key: 10**400}, "must be a")
+            self.assertRejected({key: "1e400"}, "must be a")
+        self.assertIsNone(validate._retry_f64(10**400))
+
     def test_retry_u64_helper(self):
         u = validate._retry_u64
         self.assertEqual(u(validate.U64_MAX), validate.U64_MAX)

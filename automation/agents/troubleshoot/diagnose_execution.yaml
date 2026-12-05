@@ -542,10 +542,13 @@ workflow:
       # completion -- it starts nothing and writes nothing, so retries only
       # cost money: max_attempts 3 (= total tries) allows up to two extra
       # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
-      # is our bug and is not retried).
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:
@@ -654,10 +657,13 @@ workflow:
       # completion -- it starts nothing and writes nothing, so retries only
       # cost money: max_attempts 3 (= total tries) allows up to two extra
       # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
-      # is our bug and is not retried).
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:

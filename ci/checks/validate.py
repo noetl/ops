@@ -298,14 +298,16 @@ def _retry_f64(v):
     """A finite, non-negative number; numeric strings count (tools `as_f64`)."""
     if isinstance(v, bool):
         return None
-    if isinstance(v, (int, float)):
-        n = float(v)
-    elif isinstance(v, str):
-        try:
+    try:
+        if isinstance(v, (int, float)):
+            n = float(v)
+        elif isinstance(v, str):
             n = float(v.strip())
-        except ValueError:
+        else:
             return None
-    else:
+    except (ValueError, OverflowError):
+        # OverflowError: an int too large for a float (e.g. 10**400) is not a
+        # finite f64, so tools rejects it too.
         return None
     return n if math.isfinite(n) and n >= 0 else None
 
