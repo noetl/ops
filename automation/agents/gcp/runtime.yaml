@@ -31,6 +31,15 @@ workload:
   access_token: ""
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to call_gcp_mcp
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: call_gcp_mcp
+
   - step: call_gcp_mcp
     desc: Call the managed Google Cloud GKE MCP endpoint from the NoETL worker
     tool:

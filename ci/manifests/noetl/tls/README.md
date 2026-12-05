@@ -74,8 +74,9 @@ kubectl -n noetl set env deploy/noetl-worker-rust NOETL_TLS_CLIENT_CERT- NOETL_T
 
 - **Opt-in today.** These patches are applied on top of the base
   `server-rust-deployment.yaml` / `worker-rust-deployment.yaml`. Folding mTLS
-  into the Helm chart (`automation/helm/noetl`) as a values-gated default is the
-  follow-up that makes it the deployed default for GKE.
+  into the base Rust manifests under `ci/manifests/noetl/` is the follow-up that
+  makes it the deployed default for GKE. (The old Python Helm chart
+  `automation/helm/noetl` was deleted in product-fix plan #3.)
 - **Probes + mTLS.** A client-cert-requiring listener rejects the K8s probe's
   certless handshake, so the server uses a `tcpSocket` probe and the worker's
   init container curls with the client cert. A separate non-mTLS health port is

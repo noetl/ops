@@ -62,6 +62,18 @@ jobs:
       - name: validate
         run: python3 ci/checks/validate.py
 
+      # validate.py only runs the rules against the real (clean) playbooks, so
+      # a regression that disables a detection would still pass it.  These
+      # unit tests feed it known-bad playbooks.
+      - name: validate.py unit tests
+        run: python3 -m unittest ci/checks/test_validate.py
+
+      - name: retry-blocks lint unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ci/checks/test_retry_blocks.py
+
+      - name: ai_os catalog status test
+        run: python3 -B -m unittest ci.checks.test_ai_os_catalog_status -v
+
       # Applying ci/monitoring/alertpolicies.json is a MANUAL step, so the file
       # is a representation with no forcing function — the shape
       # agents/rules/representation-drift.md describes. On 2026-10-15 a missing

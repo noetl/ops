@@ -114,10 +114,12 @@ class BackendsAreCallableThroughApiMcp(unittest.TestCase):
             self.assertEqual(start["next"]["arcs"][0]["step"], names[1], path.name)
 
     def test_every_backend_gets_exactly_the_arguments_its_schema_declares(self):
-        """The server rejects undeclared tool arguments, and Ollama's request
-        must stay as it was. The Vertex project comes from the playbook's
-        workload or the worker's GOOGLE_CLOUD_PROJECT, not from this caller."""
-        sent = set(_step(_doc(DIAG), "ollama_triage")["tool"]["arguments"])
+        """The server rejects undeclared tool arguments. `mcp_triage` is the
+        step every MCP backend (Vertex, stub) is called through; Ollama is
+        called directly by `ollama_triage` and never sees these. The Vertex
+        project comes from the playbook's workload or the worker's
+        GOOGLE_CLOUD_PROJECT, not from this caller."""
+        sent = set(_step(_doc(DIAG), "mcp_triage")["tool"]["arguments"])
         self.assertEqual(sent, {"model", "temperature", "system", "messages"})
         for path in (VERTEX, STUB):
             declared = set(_doc(path)["metadata"]["expose"]["mcp"]["input_schema"]["properties"])
@@ -125,7 +127,7 @@ class BackendsAreCallableThroughApiMcp(unittest.TestCase):
 
     def test_vertex_region_default_is_not_overridden_by_the_caller(self):
         self.assertEqual(_doc(VERTEX)["workload"]["vertex_region"], "global")
-        self.assertNotIn("vertex_region", _step(_doc(DIAG), "ollama_triage")["tool"]["arguments"])
+        self.assertNotIn("vertex_region", _step(_doc(DIAG), "mcp_triage")["tool"]["arguments"])
 
 
 if __name__ == "__main__":

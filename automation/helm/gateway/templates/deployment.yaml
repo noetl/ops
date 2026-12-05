@@ -32,20 +32,21 @@ spec:
               value: {{ .Values.env.rustLog | quote }}
             - name: CORS_ALLOWED_ORIGINS
               value: {{ .Values.env.corsAllowedOrigins | quote }}
-            - name: NATS_URL
-              value: {{ .Values.env.natsUrl | quote }}
-            - name: NATS_UPDATES_SUBJECT_PREFIX
-              value: {{ .Values.env.natsUpdatesSubjectPrefix | quote }}
             - name: AUTH_PLAYBOOK_TIMEOUT_SECS
               value: {{ .Values.env.authPlaybookTimeoutSecs | quote }}
             {{- if .Values.env.publicUrl }}
             - name: GATEWAY_PUBLIC_URL
               value: {{ .Values.env.publicUrl | quote }}
             {{- end }}
-            {{- if .Values.env.authBypass }}
+            # Always explicit.  "true" is DEV ONLY (any non-guest token is
+            # admin user 0) and needs allowInsecureAuthBypass=true.
             - name: GATEWAY_AUTH_BYPASS
-              value: {{ .Values.env.authBypass | quote }}
-            {{- end }}
+              value: {{ include "gateway.authBypass" . | quote }}
+            # EHDB KV + event feed (required by gateway v3.22+ at startup).
+            - name: NOETL_KV_ADDR
+              value: {{ required "env.kvAddr is required: set it to the EHDB writer KV address (e.g. noetl-cmdbus-writer-0.noetl.svc.cluster.local:9107)" .Values.env.kvAddr | quote }}
+            - name: NOETL_EVENT_FEED_ADDR
+              value: {{ required "env.eventFeedAddr is required: set it to the EHDB writer event-feed address (e.g. noetl-cmdbus-writer-0.noetl.svc.cluster.local:9105)" .Values.env.eventFeedAddr | quote }}
             # Auth0 application metadata — informational only.
             # Surfaced via ``GET /api/runtime/contract`` so the
             # ``noetl`` CLI can bootstrap a context with the right

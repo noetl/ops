@@ -9,7 +9,7 @@ metadata:
     diagnostic flow without callers needing to remember the full
     catalog path.
 
-    Equivalent to `tool: agent framework=noetl` against
+    Equivalent to a `kind: playbook` (return_result) call against
     `automation/agents/troubleshoot/diagnose_execution` but exposed
     through the runtime-agent contract that the GUI's terminal
     prompt + run dialog already understand.
@@ -54,18 +54,32 @@ workload:
   escalate_to: "openai"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to dispatch_diagnose
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: dispatch_diagnose
+
   - step: dispatch_diagnose
     desc: Hand off to the diagnose_execution playbook
+    # `framework: noetl` is retired: call the child playbook
+    # directly and return its answer step's result.
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/troubleshoot/diagnose_execution
+      kind: playbook
+      path: automation/agents/troubleshoot/diagnose_execution
       payload:
         execution_id: "{{ workload.execution_id }}"
         triage_model: "{{ workload.triage_model }}"
         triage_mcp_server: "{{ workload.triage_mcp_server }}"
         confidence_threshold: "{{ workload.confidence_threshold }}"
         escalate_to: "{{ workload.escalate_to }}"
+      return_result: true
+      result_step: persist_diagnosis
+      # triage model call plus an optional OpenAI/Claude escalation.
+      timeout: 600
     next:
       arcs:
         - step: end

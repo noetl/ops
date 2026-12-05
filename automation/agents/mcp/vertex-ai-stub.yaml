@@ -41,7 +41,8 @@ workload:
   temperature: 0.1
 
 workflow:
-  # The runtime requires a step named `start` (same as mcp/vertex-ai).
+  # The runtime requires a step named `start` (same as mcp/vertex-ai); the
+  # server orchestrator looks it up by name.
   - step: start
     desc: Entry point; routes to canned_chat_completion
     tool:

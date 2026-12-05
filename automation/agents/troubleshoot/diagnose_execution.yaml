@@ -109,6 +109,15 @@ keychain:
     api_key: "{{ workload.anthropic_secret_path | default('') }}"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to fetch_events
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: fetch_events
+
   # ---------------------------------------------------------------------
   # 1. Fetch the failed execution's event log
   # ---------------------------------------------------------------------
@@ -118,6 +127,8 @@ workflow:
       kind: http
       method: GET
       url: "{{ workload.noetl_url }}/api/executions/{{ workload.execution_id }}?include_events=true&page_size=200"
+      # Retry audit (product-fix plan #8): read-only GET, so the now-real
+      # tool-level retry is safe. max_attempts = total tries (3 = 1 + 2 retries).
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
@@ -237,7 +248,10 @@ workflow:
       code: |
         DEFAULT_SERVER = "mcp/ollama"
         DEFAULT_MODEL = "gemma3:4b"
-        DEFAULT_OLLAMA_ENDPOINT = "http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc"
+        # Ollama is called directly on its native /api/chat (step
+        # ollama_triage), like automation/agents/mcp/ollama does. The old
+        # ollama-bridge JSON-RPC service is retired (product-fix plan #3).
+        DEFAULT_OLLAMA_ENDPOINT = "http://ollama.noetl.svc.cluster.local:11434/api/chat"
         VERTEX_STUB_SERVER = "mcp/vertex-ai-stub"
         VERTEX_AI_SERVER = "mcp/vertex-ai"
 
@@ -264,15 +278,28 @@ workflow:
             + "/api/mcp"
           )
           tool = _s(triage_mcp_tool) or "vertex_ai_chat_completion"
-        else:
+        elif server == DEFAULT_SERVER or not endpoint:
+          # Direct Ollama /api/chat. A custom server without an explicit
+          # endpoint falls back to Ollama, as the inline resolver always did.
           endpoint = endpoint or DEFAULT_OLLAMA_ENDPOINT
           tool = tool or "chat"
+        else:
+          # Custom MCP server with an explicit endpoint: kind: mcp.
+          tool = tool or "chat_completion"
+
+        transport = (
+          "mcp"
+          if server in (VERTEX_STUB_SERVER, VERTEX_AI_SERVER)
+          or (server != DEFAULT_SERVER and _s(triage_mcp_endpoint))
+          else "ollama_chat"
+        )
 
         result = {
           "status": "ok",
           "server": server,
           "endpoint": endpoint,
           "tool": tool,
+          "transport": transport,
           "model": model,
           "source_hint": (
             "vertex-stub"
@@ -289,13 +316,132 @@ workflow:
         triage_mcp_tool: "{{ workload.triage_mcp_tool }}"
         noetl_url: "{{ workload.noetl_url }}"
     next:
+      spec:
+        mode: exclusive
       arcs:
+        - when: "{{ resolve_triage_backend.transport == 'mcp' }}"
+          step: mcp_triage
         - step: ollama_triage
 
   # ---------------------------------------------------------------------
-  # 4. Cheap-first triage via the selected MCP backend
+  # 4a. Cheap-first triage: Ollama /api/chat, called directly
   # ---------------------------------------------------------------------
   - step: ollama_triage
+    desc: Classify the failure with Ollama's native /api/chat
+    tool:
+      kind: python
+      code: |
+        import json
+        import urllib.error
+        import urllib.request
+
+        # Returns the same shape the parse step reads from an MCP tool
+        # result: content[0].text holds the assistant message, _meta the
+        # usage. Any failure yields empty text plus _meta.error, so the
+        # parse step falls to confidence 0 (escalate, or unknown when
+        # escalate_to is none) instead of trusting a fabricated diagnosis.
+        endpoint = str(endpoint or "").strip()
+        model_name = str(model or "gemma3:4b").strip()
+        try:
+          temp = float(temperature)
+        except (TypeError, ValueError):
+          temp = 0.1
+        meta = {"backend": "ollama", "model": model_name, "endpoint": endpoint}
+        text = ""
+
+        if not endpoint:
+          meta["error"] = "no Ollama endpoint resolved"
+        elif endpoint.rstrip("/").endswith("/jsonrpc"):
+          meta["error"] = (
+            "ollama-bridge retired; set triage_mcp_endpoint to <ollama>/api/chat "
+            "(in-cluster default: http://ollama.noetl.svc.cluster.local:11434/api/chat)."
+          )
+        else:
+          payload = {
+            "model": model_name,
+            "messages": [
+              {"role": "system", "content": str(system or "")},
+              {"role": "user", "content": str(user_content or "")},
+            ],
+            "stream": False,
+            "options": {"temperature": temp},
+          }
+          try:
+            req = urllib.request.Request(
+              endpoint,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(body, dict):
+              meta["error"] = "Ollama /api/chat returned a non-object response"
+            elif body.get("error"):
+              meta["error"] = str(body.get("error"))[:2000]
+            else:
+              message = body.get("message") if isinstance(body.get("message"), dict) else {}
+              content = message.get("content")
+              text = content.strip() if isinstance(content, str) else ""
+              prompt_tokens = int(body.get("prompt_eval_count") or 0)
+              completion_tokens = int(body.get("eval_count") or 0)
+              usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+              }
+              meta["usage"] = usage
+              meta["ollama_response"] = {
+                k: body[k]
+                for k in ("model", "done", "done_reason", "prompt_eval_count",
+                          "eval_count", "total_duration")
+                if k in body
+              }
+              meta["ollama_response"]["usage"] = usage
+          except urllib.error.HTTPError as exc:
+            meta["error"] = f"Ollama /api/chat failed with HTTP {exc.code}: " + exc.read().decode("utf-8", errors="replace")[:1500]
+          except Exception as exc:
+            meta["error"] = f"Ollama /api/chat call failed: {type(exc).__name__}: {exc}"
+
+        result = {
+          "status": "ok",
+          "content": [{"type": "text", "text": text}],
+          "isError": "error" in meta,
+          "_meta": meta,
+        }
+      args:
+        endpoint: "{{ resolve_triage_backend.endpoint }}"
+        model: "{{ resolve_triage_backend.model }}"
+        temperature: 0.1
+        user_content: "{{ extract_failure_signal.summary | tojson }}"
+        # Strict JSON output requested. Small models sometimes wrap it
+        # in markdown fences or prose; the parser below strips both.
+        system: |
+          You are a NoETL execution-failure triage assistant. Given a
+          compact failure summary, respond with a single JSON object
+          and nothing else:
+
+            {
+              "category": "transient_5xx|auth|rate_limit|bad_request|tool_error|infra|unknown",
+              "confidence": 0.0..1.0,
+              "root_cause": "<one sentence>",
+              "suggested_action": "<one sentence, actionable>",
+              "user_message": "<one sentence, friendly, no jargon>"
+            }
+
+          Confidence reflects how sure you are about the category and
+          root_cause. Be conservative: if you can't tell from the
+          summary, set confidence below 0.5 and category=unknown.
+          Do NOT invent error codes or explanations the summary
+          doesn't support.
+    next:
+      arcs:
+        - step: parse_ollama_response
+
+  # ---------------------------------------------------------------------
+  # 4b. Cheap-first triage via an MCP backend (Vertex, stub, custom)
+  # ---------------------------------------------------------------------
+  - step: mcp_triage
     desc: Classify the failure with the selected triage MCP backend
     tool:
       kind: mcp
@@ -359,15 +505,33 @@ workflow:
         elif isinstance(triage, str):
           text = triage
 
-        meta = triage.get("_meta") if isinstance(triage, dict) and isinstance(triage.get("_meta"), dict) else {}
+        meta = dict(triage.get("_meta")) if isinstance(triage, dict) and isinstance(triage.get("_meta"), dict) else {}
 
-        # Playbook-as-MCP endpoints return the child execution summary
-        # as content[0].text, with the child execution_id in _meta. For
-        # playbook-backed MCP calls, fetch the child execution and
-        # use the actual terminal step text so the rest of this agent
-        # sees the same diagnosis JSON shape as the Ollama bridge.
-        child_execution_id = meta.get("noetl_execution_id") if isinstance(meta, dict) else None
-        if child_execution_id:
+        # The NoETL MCP server (/api/mcp, /api/mcp/{kind: Mcp path}) answers
+        # a playbook-backed tools/call with the child's selected result
+        # step: content[0].text is that value serialised, structuredContent
+        # the object itself, and _meta carries "noetl/execution_id" and
+        # "noetl/status". When the selected value is a chat_completion
+        # result ({"text": ..., "_meta": ...}), use its text, not the
+        # serialised wrapper object.
+        structured = triage.get("structuredContent") if isinstance(triage, dict) else None
+        unwrapped = False
+        if isinstance(structured, dict):
+          for cand in (structured, structured.get("result"), structured.get("context")):
+            if isinstance(cand, dict) and isinstance(cand.get("text"), str) and cand["text"].strip():
+              text = cand["text"]
+              if isinstance(cand.get("_meta"), dict):
+                meta = {**meta, **cand["_meta"]}
+              if isinstance(cand.get("usage"), dict) and cand["usage"]:
+                meta["usage"] = cand["usage"]
+              unwrapped = True
+              break
+
+        # Otherwise fetch the child execution named in _meta and use the
+        # generation step's text, so every MCP backend yields the same
+        # diagnosis JSON shape. "noetl_execution_id" is the pre-Rust key.
+        child_execution_id = (meta.get("noetl/execution_id") or meta.get("noetl_execution_id")) if isinstance(meta, dict) else None
+        if child_execution_id and not unwrapped:
           try:
             base = "{{ workload.noetl_url }}".rstrip("/")
             with urllib.request.urlopen(f"{base}/api/executions/{child_execution_id}", timeout=10) as resp:
@@ -376,7 +540,7 @@ workflow:
             for evt in events:
               if not isinstance(evt, dict):
                 continue
-              if evt.get("node_name") not in ("canned_chat_completion", "vertex_generate_content"):
+              if evt.get("node_name") not in ("canned_chat_completion", "vertex_generate_content", "ollama_chat_completion"):
                 continue
               if evt.get("event_type") not in ("command.completed", "step.exit", "call.done"):
                 continue
@@ -408,53 +572,23 @@ workflow:
             # the parent failure behind a stub lookup error.
             pass
 
-        def _parse_json_text(t):
-          t = (t or "").strip()
-          # Valid JSON as-is (an MCP envelope that carries fenced text inside a
-          # string) must not be fence-stripped.
-          try:
-            return t, json.loads(t)
-          except Exception:
-            pass
-          # Strip markdown fences ```json ... ``` if present.
-          m = re.search(r"```(?:json)?\s*(.+?)\s*```", t, re.DOTALL)
-          if m:
-            t = m.group(1).strip()
-          # Find the first { ... } block: small models sometimes prepend
-          # "Sure, here's the JSON:" before the actual object.
-          lo = t.find("{")
-          hi = t.rfind("}")
-          if lo >= 0 and hi > lo:
-            t = t[lo:hi + 1]
-          return t, json.loads(t)
+        # Strip markdown fences ```json ... ``` if present.
+        text = text.strip()
+        m = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
+        if m:
+          text = m.group(1).strip()
 
-        # POST /api/mcp serialises the whole result_step payload into
-        # content[0].text, so a playbook backend's reply arrives wrapped: the
-        # payload is {content:[{text}], text, data:{diagnosis}, _meta, ...} and
-        # the diagnosis is one level down. Unwrap until the diagnosis object
-        # (the one with `confidence`) is reached; a bare diagnosis (ollama)
-        # needs no unwrapping.
+        # Find the first { ... } block — small models sometimes prepend
+        # "Sure, here's the JSON:" before the actual object.
+        brace_start = text.find("{")
+        brace_end = text.rfind("}")
+        if brace_start >= 0 and brace_end > brace_start:
+          text = text[brace_start:brace_end + 1]
+
         parsed = None
         parse_error = None
         try:
-          for _depth in range(3):
-            text, parsed = _parse_json_text(text)
-            if not isinstance(parsed, dict) or "confidence" in parsed:
-              break
-            if isinstance(parsed.get("_meta"), dict):
-              meta = {**parsed["_meta"], **meta}
-            data = parsed.get("data")
-            if isinstance(data, dict) and isinstance(data.get("diagnosis"), dict):
-              parsed = data["diagnosis"]
-              break
-            inner = parsed.get("text")
-            if not (isinstance(inner, str) and inner.strip()):
-              content = parsed.get("content")
-              first = content[0] if isinstance(content, list) and content else None
-              inner = first.get("text") if isinstance(first, dict) else None
-            if not (isinstance(inner, str) and inner.strip()):
-              break
-            text = inner
+          parsed = json.loads(text)
         except Exception as exc:
           parse_error = f"{type(exc).__name__}: {exc}"
 
@@ -505,7 +639,9 @@ workflow:
           "raw_text": text[:2000],
         }
       args:
-        triage: "{{ ollama_triage.result | default(ollama_triage) }}"
+        # Exactly one of ollama_triage / mcp_triage ran (templates use
+        # chainable undefined, so the other resolves to undefined).
+        triage: "{{ ollama_triage | default(mcp_triage.result) | default(mcp_triage) }}"
     next:
       spec:
         mode: exclusive
@@ -566,9 +702,17 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:
@@ -673,9 +817,17 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:

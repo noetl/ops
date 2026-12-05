@@ -45,6 +45,8 @@ fetch_events ──→ extract_failure_signal ──→ ollama_triage
 | `noetl_url`            | `http://noetl-server.noetl.svc.cluster.local:8080` | NoETL API base (for fetching events)   |
 | `triage_model`         | `gemma3:4b`                                        | triage model for first-pass diagnosis  |
 | `triage_mcp_server`    | `mcp/ollama`                                       | catalog path of the triage MCP backend |
+| `triage_mcp_endpoint`  | Ollama: `http://ollama.noetl.svc.cluster.local:11434/api/chat` | Ollama `/api/chat` URL, or the MCP endpoint of a non-Ollama backend |
+| `triage_mcp_tool`      | `chat_completion` (MCP backends)                   | MCP tool name on a non-Ollama backend  |
 | `confidence_threshold` | `0.7`                                              | escalate when local confidence < this  |
 | `escalate_to`          | `openai`                                           | `openai` / `claude` / `none`           |
 | `openai_credential`    | `openai_token`                                     | keychain entry for OpenAI API key      |
@@ -124,8 +126,18 @@ URL — that route was removed.
 
 ## Prerequisites
 
-- Triage MCP backend registered in the catalog. Local development uses
-  the Ollama bridge sidecar at `mcp/ollama` (NoETL-as-AI-OS Gap 5 — see
-  `noetl/tools/ollama_bridge/catalog_template.yaml`)
+- The default backend (`triage_mcp_server: mcp/ollama`) is called directly:
+  step `ollama_triage` POSTs to Ollama's native `/api/chat`
+  (`http://ollama.noetl.svc.cluster.local:11434/api/chat` by default). No MCP
+  hop and no catalog registration is needed for it.
+- Non-Ollama backends (`mcp/vertex-ai`, `mcp/vertex-ai-stub`, or a custom
+  server with an explicit `triage_mcp_endpoint`) go through step `mcp_triage`
+  (`kind: mcp`), which needs the `kind: mcp` tool enabled on the worker.
+- An Ollama server in the cluster: `automation/agents/ai_os/lifecycle/deploy.yaml`
+  deploys it with kubectl.
+- The old ollama-bridge JSON-RPC sidecar (`ollama-bridge:8765/jsonrpc`, tool
+  `chat`) is retired (product-fix plan #3). If you override `triage_mcp_endpoint` for
+  Ollama, point it at `<ollama>/api/chat`. A `/jsonrpc` URL is rejected without
+  a request (empty triage, so the run escalates or reports `unknown`).
 - A model pulled locally when using the Ollama backend (`ollama pull gemma3:4b`)
 - For escalation: `openai_token` in the keychain

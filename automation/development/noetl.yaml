@@ -322,8 +322,9 @@ workflow:
           }
 
           # This playbook is the kind-cluster install path only. The GKE
-          # install path lives under automation/gcp_gke/ and uses the
-          # Helm chart at automation/helm/noetl/. See
+          # production path deploys the Rust manifests under
+          # ci/manifests/noetl/ (the old Python Helm chart
+          # automation/helm/noetl was deleted in product-fix plan #3). See
           # https://github.com/noetl/ops/wiki/automation-gcp-gke.
           looks_like_managed_kubernetes() {
             case "${1:-}" in
