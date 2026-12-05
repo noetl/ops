@@ -54,6 +54,15 @@ workload:
   escalate_to: "openai"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to dispatch_diagnose
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: dispatch_diagnose
+
   - step: dispatch_diagnose
     desc: Hand off to the diagnose_execution playbook
     # `framework: noetl` is retired: call the child playbook

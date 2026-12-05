@@ -109,6 +109,15 @@ keychain:
     api_key: "{{ workload.anthropic_secret_path | default('') }}"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to fetch_events
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: fetch_events
+
   # ---------------------------------------------------------------------
   # 1. Fetch the failed execution's event log
   # ---------------------------------------------------------------------
@@ -118,6 +127,8 @@ workflow:
       kind: http
       method: GET
       url: "{{ workload.noetl_url }}/api/executions/{{ workload.execution_id }}?include_events=true&page_size=200"
+      # Retry audit (product-fix plan #8): read-only GET, so the now-real
+      # tool-level retry is safe. max_attempts = total tries (3 = 1 + 2 retries).
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
@@ -536,9 +547,17 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:
@@ -643,9 +662,17 @@ workflow:
 
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
+      # Retry audit (product-fix plan #8): this POST is a stateless LLM
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried). `retry_on: []` turns off retries on
+      # errors (timeouts, transport failures): a timeout may come after the
+      # provider already ran and billed the completion.
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
+        retry_on: []
         backoff_seconds: 2
     next:
       arcs:
