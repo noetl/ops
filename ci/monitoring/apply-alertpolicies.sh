@@ -21,9 +21,11 @@
 # Managed fields: displayName, combiner, enabled, conditions (condition
 # displayName, PromQL query, duration, evaluationInterval),
 # notificationChannels, documentation (content and mimeType), severity,
-# userLabels (priority today; any other labels the JSON starts managing),
+# userLabels (top-level `priority` plus an optional per-policy `userLabels`
+# map; top-level priority wins on a conflict),
 # alertStrategy.notificationPrompts.
 # Per-policy JSON keys: severity (CRITICAL|ERROR|WARNING), priority (p1..p4),
+# userLabels (optional string map of extra labels),
 # notificationPrompts (default ["OPENED","CLOSED"]; ["OPENED"] = no resolve mail).
 #
 # On UPDATE, userLabels and alertStrategy are merged client-side with the live
@@ -45,7 +47,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run|--diff) DRY=1 ;;
     --only) ONLY="${2:?--only needs a regex}"; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -101,8 +103,19 @@ def desired(pol):
         if pol['severity'] not in SEVERITIES:
             sys.exit(f"bad severity {pol['severity']!r} on {pol['displayName']!r}")
         body['severity'] = pol['severity']
+    # userLabels: the policy's own `userLabels` map plus the top-level
+    # `priority` shorthand. If both set priority, the TOP-LEVEL key wins (it is
+    # the one validators and check-alertpolicies.sh require); the map is for
+    # additional labels. The map itself is never copied into the body verbatim,
+    # only the merged result, so the API gets plain string-to-string labels.
+    labels = dict(pol.get('userLabels') or {})
+    for k, v in labels.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            sys.exit(f"userLabels must be string:string on {pol['displayName']!r}: {k!r}={v!r}")
     if pol.get('priority'):
-        body['userLabels'] = {"priority": pol['priority']}
+        labels['priority'] = pol['priority']
+    if labels:
+        body['userLabels'] = labels
     # Always send alertStrategy. The updateMask includes alertStrategy, and a
     # PATCH that names a field in the mask but omits it from the body CLEARS it.
     # Absent notificationPrompts in the JSON means the documented default
@@ -137,8 +150,16 @@ def merge_live(body, existing):
         body['alertStrategy'] = strat
     return body
 
-def view(p):
-    """The managed fields of a policy, normalised so live and desired compare."""
+def managed_label_keys(body):
+    """Label keys the repo manages for this policy: priority + its userLabels map."""
+    return {"priority"} | set(body.get('userLabels') or {})
+
+def view(p, label_keys=frozenset({"priority"})):
+    """The managed fields of a policy, normalised so live and desired compare.
+
+    label_keys: the userLabels keys the repo manages for this policy. Only those
+    are compared; unknown live keys are preserved by merge_live, not diffed.
+    """
     c = (p.get('conditions') or [{}])
     pq = c[0].get('conditionPrometheusQueryLanguage', {}) if len(c) == 1 else {}
     # Missing live notificationPrompts is treated as ["OPENED","CLOSED"], not
@@ -165,6 +186,9 @@ def view(p):
         "notificationChannels": sorted(p.get('notificationChannels', [])),
         "severity": p.get('severity', 'SEVERITY_UNSPECIFIED'),
         "priority": (p.get('userLabels') or {}).get('priority'),
+        # every other repo-managed label (priority is shown on its own line)
+        "userLabels": {k: (p.get('userLabels') or {}).get(k)
+                       for k in sorted(set(label_keys) - {"priority"})},
         "notificationPrompts": sorted(strat),
     }
 
@@ -175,7 +199,7 @@ def short(v):
 def print_merged_maps(existing, merged):
     """Show the client-side merge of userLabels and alertStrategy."""
     for key, managed in (
-        ("userLabels", {"priority"}),
+        ("userLabels", managed_label_keys(merged)),
         ("alertStrategy", {"notificationPrompts"}),
     ):
         lv = existing.get(key) or {}
@@ -196,8 +220,9 @@ for pol in selected:
     body = desired(pol)
     existing = by_name.get(pol['displayName'])
     if existing:
+        keys = managed_label_keys(body)
         body = merge_live(body, existing)
-        lv, dv = view(existing), view(body)
+        lv, dv = view(existing, keys), view(body, keys)
         diffs = [k for k in dv if lv[k] != dv[k]]
         if not diffs:
             unchanged += 1

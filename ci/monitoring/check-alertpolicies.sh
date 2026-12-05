@@ -198,11 +198,11 @@ for p in pol:
     # apply-alertpolicies.sh desired()). Also compare any userLabels the JSON
     # itself starts setting. Extra live keys are preserved by merge_live and
     # are not reported as drift.
-    want_labels = {}
+    # Same rule as apply-alertpolicies.sh desired(): the policy's userLabels
+    # map first, then the top-level priority, which wins on a conflict.
+    want_labels = dict(p.get("userLabels") or {})
     if p.get("priority"):
         want_labels["priority"] = p["priority"]
-    if p.get("userLabels"):
-        want_labels.update(p["userLabels"])
     have_labels = l.get("userLabels") or {}
     for k, v in want_labels.items():
         hv = have_labels.get(k)
