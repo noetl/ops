@@ -4,8 +4,8 @@ metadata:
   name: noetl_lifecycle_bump_image
   path: automation/agents/noetl/lifecycle/bump_image
   description: |
-    Lifecycle agent: bump the noetl-server / noetl-worker /
-    ollama-bridge container images to a target tag. For public
+    Lifecycle agent: bump the noetl-server / noetl-worker
+    container images to a target tag. For public
     external registries such as GHCR and Quay, it first verifies
     the target image tag is visible to the registry API, then waits
     for Kubernetes rollouts to converge.
@@ -16,10 +16,10 @@ metadata:
     to the event store, can be replayed, and surfaces per-component
     status via the standard agent envelope.
 
-    By default touches all three AI-OS components (server, worker,
-    bridge). Override ``workload.components`` to bump a subset
-    (e.g. just the bridge during a hotfix iteration without
-    recycling worker capacity).
+    By default touches the server and worker. Override
+    ``workload.components`` to bump a subset (e.g. just the server
+    during a hotfix iteration without recycling worker capacity).
+    (The ollama-bridge component is retired, product-fix plan #3.)
 
     **Idempotent.** Re-running with the same tag is a no-op
     (kubectl set image is naturally idempotent; the rollout wait
@@ -28,8 +28,8 @@ metadata:
 
     **Optional-dependency contract.** Only acts on Deployments that
     actually exist; missing Deployments are reported as "skipped"
-    rather than treated as errors. So bumping a cluster that hasn't
-    deployed the bridge yet doesn't fail the whole playbook.
+    rather than treated as errors. So bumping a cluster that lacks
+    one of the components doesn't fail the whole playbook.
 
     **Registry-availability guard.** GHCR release tags can appear in
     GitHub releases before the package manifest is pullable. The
@@ -73,11 +73,10 @@ workload:
 
   # Components to bump. Each entry is a Deployment name. The default
   # set covers the AI-OS bring-up; operators trim this to a subset
-  # for surgical iterations (just bridge while debugging Gap 5, etc.).
+  # for surgical iterations.
   components:
     - "noetl-server"
     - "noetl-worker"
-    - "ollama-bridge"
 
   # Wait timeout per component (seconds). Cold-start can take 60+s
   # on commodity nodes when the new image isn't pre-pulled. 300s

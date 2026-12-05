@@ -762,33 +762,21 @@ workflow:
       kind: shell
       cmds:
         - |
-          echo "Deploying NoETL..."
-          helm upgrade --install noetl ./automation/helm/noetl \
-            --namespace {{ workload.noetl_namespace }} \
-            --create-namespace \
-            --set image.repository={{ workload.noetl_image_repository }} \
-            --set image.tag={{ workload.noetl_image_tag }} \
-            --set image.pullPolicy={{ workload.noetl_image_pull_policy }} \
-            --set externalService.enabled={{ workload.noetl_external_service_enabled | lower }} \
-            --set externalService.type={{ workload.noetl_external_service_type }} \
-            --set externalService.port={{ workload.noetl_service_port }} \
-            --set persistence.data.enabled={{ workload.noetl_persistence_data_enabled | lower }} \
-            --set persistence.logs.enabled={{ workload.noetl_persistence_logs_enabled | lower }} \
-            --set persistence.data.storageClassName={{ workload.noetl_data_storage_class }} \
-            --set persistence.data.size={{ workload.noetl_data_size }} \
-            --set persistence.logs.storageClassName={{ workload.noetl_logs_storage_class }} \
-            --set persistence.logs.size={{ workload.noetl_logs_size }} \
-            --set workerPool.enabled={{ workload.noetl_worker_pool_enabled | lower }} \
-            --set ingress.enabled={{ workload.noetl_ingress_enabled | lower }} \
-            --set ingress.className={{ workload.noetl_ingress_class }} \
-            --set ingress.host={{ workload.noetl_ingress_host }} \
-            --set ingress.managedCertificate.enabled={{ workload.noetl_ingress_managed_cert_enabled | lower }} \
-            --set ingress.managedCertificate.name={{ workload.noetl_ingress_managed_cert_name }} \
-            --set-string ingress.annotations.kubernetes\.io/ingress\.allow-http={{ workload.noetl_ingress_allow_http | lower }} \
-            --set-string secrets.postgresPassword={{ workload.postgres_password }} \
-            --set-string secrets.noetlPassword={{ workload.noetl_password }}
-          kubectl wait --for=condition=ready pod -l app=noetl-server -n {{ workload.noetl_namespace }} --timeout=180s || true
-          kubectl wait --for=condition=ready pod -l app=noetl-worker -n {{ workload.noetl_namespace }} --timeout=180s || true
+          # RETIRED PATH -- refuses to run.  product-fix plan #3.
+          #
+          # This step helm-installed automation/helm/noetl, the legacy Python chart.
+          # Its server and worker Deployments rendered `command: ["python"]` with
+          # `-m noetl.server` / `-m noetl.worker`, modules that no longer exist, so
+          # every install produced crash-looping pods.  The chart has been deleted.
+          # NoETL is Rust-only: deploy from ci/manifests/noetl/ (GKE / prod) or
+          # automation/development/noetl.yaml (local kind).
+          echo "ERROR: deploy_noetl_helm installed the retired PYTHON helm chart automation/helm/noetl,"
+          echo "  which has been deleted (product-fix plan #3). Its server/worker ran"
+          echo "  python -m noetl.server / noetl.worker, which no longer exist."
+          echo "  Deploy the Rust stack instead:"
+          echo "    GKE / prod: kubectl apply the manifests under ci/manifests/noetl/"
+          echo "    local kind: noetl run automation/development/noetl.yaml"
+          exit 1
     next:
       spec:
         mode: exclusive

@@ -46,9 +46,10 @@ workload:
   namespace: noetl
   expected_kube_context: "kind-noetl"
   ollama:
-    model: "gemma2:2b"
-  bridge:
-    helm_release: "noetl"
+    # Must match the model the direct Ollama callers default to
+    # (mcp/ollama, troubleshoot, travel, model_backend.DEFAULT_MODEL) and
+    # lifecycle/deploy's default; mcp/test_default_model.py checks this.
+    model: "gemma3:4b"
 
 workflow:
   - step: start
@@ -74,12 +75,10 @@ workflow:
         expected_kube_context: "{{ workload.expected_kube_context }}"
         ollama:
           model: "{{ workload.ollama.model }}"
-        bridge:
-          helm_release: "{{ workload.bridge.helm_release }}"
       return_result: true
       result_step: "{% if workload.verb == 'deploy' %}verify_reachability{% elif workload.verb == 'undeploy' %}delete_ollama{% else %}render_catalog_status{% endif %}"
-      # deploy waits up to 300 s for Ollama, pulls the model (minutes on a
-      # cold PVC), then waits up to 120 s for the bridge: the playbook tool's
+      # deploy waits up to 300 s for Ollama and pulls the model (minutes on a
+      # cold PVC): the playbook tool's
       # 180 s return_result default would fail a healthy deploy.
       timeout: 1800
     next:

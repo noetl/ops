@@ -100,54 +100,21 @@ workflow:
       kind: shell
       cmds:
         - |
-          echo ""
-          echo "Deploying NoETL Stack..."
-
-          # Build helm values
-          HELM_ARGS=""
-
-          # Server image
-          if [ -n "{{ workload.registry }}" ]; then
-            HELM_ARGS="$HELM_ARGS --set image.repository={{ workload.registry }}/{{ workload.server_image }}"
-          fi
-
-          # Worker pool
-          if [ "{{ workload.enable_rust_workers }}" = "true" ]; then
-            HELM_ARGS="$HELM_ARGS --set workerPool.enabled=true"
-            if [ -n "{{ workload.registry }}" ]; then
-              HELM_ARGS="$HELM_ARGS --set workerPool.image.repository={{ workload.registry }}/{{ workload.worker_pool_image }}"
-            fi
-          else
-            HELM_ARGS="$HELM_ARGS --set workerPool.enabled=false"
-          fi
-
-          # Python workers
-          if [ "{{ workload.enable_python_workers }}" = "true" ]; then
-            HELM_ARGS="$HELM_ARGS --set worker.replicas=3"
-          else
-            HELM_ARGS="$HELM_ARGS --set worker.replicas=0"
-          fi
-
-          # TempStore cache limits (applied to both server and worker)
-          if [ -n "{{ workload.noetl_tempstore_max_ref_cache_entries }}" ]; then
-            HELM_ARGS="$HELM_ARGS --set config.server.NOETL_TEMPSTORE_MAX_REF_CACHE_ENTRIES={{ workload.noetl_tempstore_max_ref_cache_entries }}"
-            HELM_ARGS="$HELM_ARGS --set config.worker.NOETL_TEMPSTORE_MAX_REF_CACHE_ENTRIES={{ workload.noetl_tempstore_max_ref_cache_entries }}"
-          fi
-          if [ -n "{{ workload.noetl_tempstore_max_memory_cache_entries }}" ]; then
-            HELM_ARGS="$HELM_ARGS --set config.server.NOETL_TEMPSTORE_MAX_MEMORY_CACHE_ENTRIES={{ workload.noetl_tempstore_max_memory_cache_entries }}"
-            HELM_ARGS="$HELM_ARGS --set config.worker.NOETL_TEMPSTORE_MAX_MEMORY_CACHE_ENTRIES={{ workload.noetl_tempstore_max_memory_cache_entries }}"
-          fi
-
-          echo "Helm args: $HELM_ARGS"
-
-          helm upgrade --install noetl automation/helm/noetl \
-            --namespace {{ workload.namespace }} \
-            $HELM_ARGS \
-            --wait \
-            --timeout 10m
-
-          echo ""
-          echo "Deployment initiated"
+          # RETIRED PATH -- refuses to run.  product-fix plan #3.
+          #
+          # This step helm-installed automation/helm/noetl, the legacy Python chart.
+          # Its server and worker Deployments rendered `command: ["python"]` with
+          # `-m noetl.server` / `-m noetl.worker`, modules that no longer exist, so
+          # every install produced crash-looping pods.  The chart has been deleted.
+          # NoETL is Rust-only: deploy from ci/manifests/noetl/ (GKE / prod) or
+          # automation/development/noetl.yaml (local kind).
+          echo "ERROR: helm_deploy installed the retired PYTHON helm chart automation/helm/noetl,"
+          echo "  which has been deleted (product-fix plan #3). Its server/worker ran"
+          echo "  python -m noetl.server / noetl.worker, which no longer exist."
+          echo "  Deploy the Rust stack instead:"
+          echo "    GKE / prod: kubectl apply the manifests under ci/manifests/noetl/"
+          echo "    local kind: noetl run automation/development/noetl.yaml"
+          exit 1
     next:
       spec:
         mode: exclusive
@@ -160,16 +127,21 @@ workflow:
       kind: shell
       cmds:
         - |
-          echo ""
-          echo "Upgrading NoETL Stack..."
-
-          helm upgrade noetl automation/helm/noetl \
-            --namespace {{ workload.namespace }} \
-            --reuse-values \
-            --wait \
-            --timeout 5m
-
-          echo "Upgrade complete"
+          # RETIRED PATH -- refuses to run.  product-fix plan #3.
+          #
+          # This step helm-installed automation/helm/noetl, the legacy Python chart.
+          # Its server and worker Deployments rendered `command: ["python"]` with
+          # `-m noetl.server` / `-m noetl.worker`, modules that no longer exist, so
+          # every install produced crash-looping pods.  The chart has been deleted.
+          # NoETL is Rust-only: deploy from ci/manifests/noetl/ (GKE / prod) or
+          # automation/development/noetl.yaml (local kind).
+          echo "ERROR: helm_upgrade installed the retired PYTHON helm chart automation/helm/noetl,"
+          echo "  which has been deleted (product-fix plan #3). Its server/worker ran"
+          echo "  python -m noetl.server / noetl.worker, which no longer exist."
+          echo "  Deploy the Rust stack instead:"
+          echo "    GKE / prod: kubectl apply the manifests under ci/manifests/noetl/"
+          echo "    local kind: noetl run automation/development/noetl.yaml"
+          exit 1
     next:
       spec:
         mode: exclusive

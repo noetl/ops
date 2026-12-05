@@ -45,7 +45,12 @@ workload:
   ollama_model: "gemma3:4b"
   openai_model: "gpt-4o-mini"
   anthropic_model: "claude-haiku-4-5-20251001"
-  ollama_bridge_url: "http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc"
+  # Native Ollama chat API, passed to automation/agents/mcp/ollama.
+  ollama_url: "http://ollama.noetl.svc.cluster.local:11434/api/chat"
+  # Deprecated alias for ollama_url. Honoured only when it is NOT a
+  # /jsonrpc URL: the ollama-bridge JSON-RPC service is retired
+  # (product-fix plan #3), so a bridge URL here is ignored in favour of ollama_url.
+  ollama_bridge_url: ""
   enrich_with_google_places: false
   classifier_system_prompt: |
     You are a travel agent classifier. Given a user query, return ONLY
@@ -407,8 +412,8 @@ workflow:
   # 2c. Intent classification — Ollama through the MCP playbook.
   #
   # Mirrors the Vertex AI branch: the travel runtime dispatches through
-  # a NoETL agent hop while automation/agents/mcp/ollama owns the
-  # in-cluster ollama-bridge JSON-RPC endpoint.
+  # a NoETL agent hop while automation/agents/mcp/ollama calls the
+  # in-cluster Ollama /api/chat endpoint (workload.ollama_url).
   # ---------------------------------------------------------------------
   - step: classify_via_ollama_mcp
     desc: Classify intent via the Ollama MCP playbook
@@ -425,7 +430,7 @@ workflow:
           system: "{{ workload.classifier_system_prompt }}"
           temperature: 0
           model: "{{ workload.ollama_model }}"
-          ollama_endpoint: "{{ workload.ollama_bridge_url }}"
+          ollama_endpoint: "{{ workload.ollama_bridge_url if (workload.ollama_bridge_url and '/jsonrpc' not in workload.ollama_bridge_url) else workload.ollama_url }}"
       return_result: true
       result_step: ollama_chat_completion
       # local/CPU Ollama inference can be slow on a cold model.
