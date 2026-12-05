@@ -25,11 +25,12 @@ would get this gate switched off.  They are validated by `helm lint` instead,
 which understands the templating.
 """
 from __future__ import annotations
+import math
 import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "server-playbooks": 6}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "retry-blocks": 100, "server-playbooks": 6}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -91,11 +92,100 @@ def check_charts() -> bool:
         return False
     failures = []
     for c in charts:
-        r = subprocess.run(["helm", "lint", c], capture_output=True, text=True)
+        # A chart with `required` values ships ci/lint-values.yaml (the helm
+        # chart-testing convention) so lint can render it.
+        lint_values = os.path.join(c, "ci", "lint-values.yaml")
+        extra = ["-f", lint_values] if os.path.exists(lint_values) else []
+        r = subprocess.run(["helm", "lint", c, *extra], capture_output=True, text=True)
         if r.returncode != 0:
             first = next((ln for ln in r.stdout.splitlines() if "[ERROR]" in ln), "lint failed")
             failures.append(f"{c}: {first.strip()}")
     return report("charts", len(charts), failures)
+
+
+GATEWAY_CHART = "automation/helm/gateway"
+_KV = "kv.example.invalid:9107"
+_FEED = "feed.example.invalid:9105"
+
+
+def _render_gateway(*sets: str) -> subprocess.CompletedProcess:
+    args = ["helm", "template", "t", GATEWAY_CHART]
+    for s in sets:
+        args += ["--set-string" if s.startswith("str:") else "--set", s.removeprefix("str:")]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def _gateway_env(rendered: str) -> dict[str, str] | None:
+    import yaml
+    for d in yaml.safe_load_all(rendered):
+        if isinstance(d, dict) and d.get("kind") == "Deployment":
+            c = d["spec"]["template"]["spec"]["containers"][0]
+            return {e["name"]: e.get("value") for e in c.get("env") or []}
+    return None
+
+
+def check_gateway_chart() -> bool:
+    """product-fix plan #1.  The gateway chart defaulted GATEWAY_AUTH_BYPASS to "true"
+    (any non-guest token becomes admin user 0) and never rendered the EHDB
+    addresses gateway v3.22 needs at startup.  Pin the fixed contract:
+    bypass is off by default and needs an explicit DEV ONLY acknowledgement
+    whatever the Service type, both EHDB addresses are required, and the
+    retired NATS env is gone."""
+    if subprocess.run(["which", "helm"], capture_output=True).returncode != 0:
+        print("── gateway-chart: helm not on PATH; cannot validate")
+        return False
+    addrs = (f"str:env.kvAddr={_KV}", f"str:env.eventFeedAddr={_FEED}")
+    ack_err = "allowInsecureAuthBypass"
+    cases: list[tuple[str, tuple[str, ...], dict[str, str] | None, str | None]] = [
+        # (name, --set args, expected env subset, expected failure substring)
+        ("default render", addrs,
+         {"GATEWAY_AUTH_BYPASS": "false", "NOETL_KV_ADDR": _KV, "NOETL_EVENT_FEED_ADDR": _FEED}, None),
+        ("bypass without ack fails", (*addrs, "env.authBypass=true"), None, ack_err),
+        ("bypass string without ack fails", (*addrs, "str:env.authBypass=true"), None, ack_err),
+        ("bypass '1' without ack fails", (*addrs, "str:env.authBypass=1"), None, ack_err),
+        ("bypass without ack fails on NodePort",
+         (*addrs, "env.authBypass=true", "service.type=NodePort", "service.nodePort=30090"), None, ack_err),
+        ("bypass without ack fails on ClusterIP",
+         (*addrs, "env.authBypass=true", "service.type=ClusterIP"), None, ack_err),
+        ("bypass with ack renders true",
+         (*addrs, "str:env.authBypass=true", "allowInsecureAuthBypass=true"), {"GATEWAY_AUTH_BYPASS": "true"}, None),
+        ("explicit false renders false", (*addrs, "env.authBypass=false"), {"GATEWAY_AUTH_BYPASS": "false"}, None),
+        ("missing kvAddr fails", (addrs[1],), None, "env.kvAddr is required"),
+        ("missing eventFeedAddr fails", (addrs[0],), None, "env.eventFeedAddr is required"),
+        ("empty kvAddr fails", ("str:env.kvAddr=", addrs[1]), None, "env.kvAddr is required"),
+        # Fixtures mirroring the in-repo callers' value sets.
+        ("caller: kind dev (automation/infrastructure/gateway.yaml)",
+         (*addrs, "str:env.authBypass=true", "allowInsecureAuthBypass=true",
+          "service.type=NodePort", "service.nodePort=30090"), {"GATEWAY_AUTH_BYPASS": "true"}, None),
+        ("caller: IAP GKE with defaults (no EHDB writer) refuses to render",
+         ("str:env.authBypass=false", "str:env.kvAddr=", "str:env.eventFeedAddr=",
+          "service.type=LoadBalancer", "ingress.enabled=true"), None, "is required"),
+        ("caller: IAP GKE with addresses", (*addrs, "str:env.authBypass=false",
+          "service.type=ClusterIP", "ingress.enabled=true"), {"GATEWAY_AUTH_BYPASS": "false"}, None),
+    ]
+    failures = []
+    for name, sets, want_env, want_err in cases:
+        r = _render_gateway(*sets)
+        if want_err is not None:
+            if r.returncode == 0:
+                failures.append(f"{name}: rendered, expected failure containing {want_err!r}")
+            elif want_err not in r.stderr:
+                failures.append(f"{name}: failed with {r.stderr.strip()[:200]!r}, expected {want_err!r}")
+            continue
+        if r.returncode != 0:
+            failures.append(f"{name}: render failed: {r.stderr.strip()[:200]}")
+            continue
+        env = _gateway_env(r.stdout)
+        if env is None:
+            failures.append(f"{name}: no Deployment in render")
+            continue
+        for k, v in (want_env or {}).items():
+            if env.get(k) != v:
+                failures.append(f"{name}: {k}={env.get(k)!r}, expected {v!r}")
+        nats = sorted(k for k in env if k.startswith("NATS_"))
+        if nats:
+            failures.append(f"{name}: retired NATS env still rendered: {', '.join(nats)}")
+    return report("gateway-chart", len(cases), failures)
 
 
 def check_shell() -> bool:
@@ -325,11 +415,211 @@ def check_server_playbooks() -> bool:
     return report("server-playbooks", len(paths), failures)
 
 
+# Tool-level `retry:` contract (product-fix plan #8).  Mirrors the noetl
+# server's registration check (catalog `tool_retry_findings`, errors only),
+# which is itself aligned key for key with the noetl-tools parser
+# (`RetryConfig::from_value`).  Since the tools engine now really retries, a
+# block the parser refuses fails the playbook at register/run time; catch it
+# here before merge instead.
+RETRY_ALLOWED_KEYS = (
+    "max_retries", "max_attempts",
+    "initial_delay_ms", "initial_delay", "backoff_seconds", "backoff",
+    "max_delay_ms", "max_delay",
+    "backoff_multiplier", "retry_on_status", "retry_on",
+)
+# Keys the parser names explicitly as unsupported (policy rules do this).
+RETRY_POLICY_ONLY_KEYS = frozenset({"retry_when", "stop_when"})
+RETRY_BACKOFF_MODES = frozenset({"exponential", "linear", "fixed", "constant"})
+# `connection` / `connection_error` are aliases for http, io and database.
+RETRY_ON_CATEGORIES = (
+    "timeout", "http", "database", "io", "process", "execution",
+    "connection", "connection_error",
+)
+# Kinds that start a child execution: a retry there would start another child
+# playbook/agent run, so the server refuses it.
+RETRY_FORBIDDEN_KINDS = frozenset({"playbook", "playbooks", "agent"})
+
+
+def _is_template(v) -> bool:
+    return isinstance(v, str) and "{{" in v
+
+
+def _retry_f64(v):
+    """A finite, non-negative number; numeric strings count (tools `as_f64`)."""
+    if isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            n = float(v)
+        elif isinstance(v, str):
+            n = float(v.strip())
+        else:
+            return None
+    except (ValueError, OverflowError):
+        # OverflowError: an int too large for a float (e.g. 10**400) is not a
+        # finite f64, so tools rejects it too.
+        return None
+    return n if math.isfinite(n) and n >= 0 else None
+
+
+U64_MAX = 2**64 - 1
+
+
+def _retry_u64(v):
+    """A non-negative integer that fits a u64; integral floats and numeric
+    strings count.  Mirrors the server's `retry_u64` (catalog.rs): an in-range
+    integer is taken as is, anything else must be an integral finite number
+    `<= u64::MAX as f64` (which is 2**64 after rounding; the Rust cast then
+    saturates to u64::MAX)."""
+    if isinstance(v, int) and not isinstance(v, bool):
+        if 0 <= v <= U64_MAX:
+            return v
+        if v < 0:
+            return None
+        try:  # an over-range YAML integer is read as a float by the server
+            v = float(v)
+        except OverflowError:
+            return None
+    n = _retry_f64(v)
+    if n is None or n != int(n) or n > float(U64_MAX):
+        return None
+    return min(int(n), U64_MAX)
+
+
+def _retry_list(v) -> list:
+    return v if isinstance(v, list) else [v]
+
+
+def _backoff_strategy(v) -> bool:
+    return isinstance(v, str) and v.strip().lower() in RETRY_BACKOFF_MODES
+
+
+def _retry_value_problem(key: str, v):
+    """Type-check one retry value; None when acceptable (templates always are)."""
+    if _is_template(v):
+        return None
+    if key in ("max_retries", "max_attempts", "initial_delay_ms", "max_delay_ms"):
+        return None if _retry_u64(v) is not None else "must be a non-negative integer"
+    if key in ("initial_delay", "backoff_seconds", "max_delay"):
+        return None if _retry_f64(v) is not None else "must be a non-negative number"
+    if key == "backoff_multiplier":
+        n = _retry_f64(v)
+        return None if n is not None and n >= 1 else "must be a number >= 1"
+    if key == "backoff":
+        if _backoff_strategy(v) or _retry_f64(v) is not None:
+            return None
+        return "must be a number of seconds or one of exponential, linear, fixed"
+    if key == "retry_on_status":
+        for i in _retry_list(v):
+            code = None if _is_template(i) else _retry_u64(i)
+            if not _is_template(i) and not (code is not None and 100 <= code <= 599):
+                return "entries must be HTTP status codes (100-599)"
+        return None
+    if key == "retry_on":
+        for i in _retry_list(v):
+            if _is_template(i):
+                continue
+            if not isinstance(i, str):
+                return "entries must be strings"
+            c = i.strip().lower()
+            if c not in RETRY_ON_CATEGORIES:
+                return f"has unknown category '{c}'; expected one of {', '.join(RETRY_ON_CATEGORIES)}"
+    return None
+
+
+def _retry_slot(key: str, v):
+    """Which mutually exclusive setting `key` fills (tools `claim`).  A
+    strategy-name or templated `backoff` does not set the delay."""
+    if key in ("max_retries", "max_attempts"):
+        return "retry count"
+    if key in ("initial_delay_ms", "initial_delay", "backoff_seconds"):
+        return "initial delay"
+    if key == "backoff" and not _backoff_strategy(v) and not _is_template(v):
+        return "initial delay"
+    if key in ("max_delay_ms", "max_delay"):
+        return "max delay"
+    return None
+
+
+def retry_block_errors(kind, retry) -> list[str]:
+    """Problems with one tool-level `retry:` value on a tool of `kind`.
+    `retry: null` means no retry and is clean."""
+    if retry is None:
+        return []
+    errs = []
+    if isinstance(kind, str) and kind.lower() in RETRY_FORBIDDEN_KINDS:
+        errs.append(f"retry is not allowed on kind '{kind}' (it would re-start a child execution)")
+    if isinstance(retry, dict):
+        slots: dict[str, str] = {}
+        for k, v in retry.items():
+            key = str(k)
+            if key in RETRY_POLICY_ONLY_KEYS:
+                errs.append(f"retry.{key} is not supported on a tool retry: block; "
+                            "use a policy rule (spec.policy.rules with then: do: retry)")
+                continue
+            if key not in RETRY_ALLOWED_KEYS:
+                errs.append(f"unknown retry key '{key}'; allowed: {', '.join(RETRY_ALLOWED_KEYS)}")
+                continue
+            problem = _retry_value_problem(key, v)
+            if problem:
+                errs.append(f"retry.{key} {problem}")
+            slot = _retry_slot(key, v)
+            if slot is None:
+                continue
+            if slot in slots:
+                hint = " (max_attempts = total runs = max_retries + 1)" if slot == "retry count" else ""
+                errs.append(f"retry keys '{slots[slot]}' and '{key}' both set the {slot}; use only one{hint}")
+            else:
+                slots[slot] = key
+    elif _is_template(retry):
+        pass  # only known after rendering on the worker
+    elif isinstance(retry, (bool, int, float)):
+        errs.append(f"retry: {retry!r} is not supported; write a mapping, e.g. "
+                    "retry: {max_attempts: 3} (total runs) or retry: {max_retries: 2}; "
+                    "omit retry: for none")
+    else:
+        errs.append(f"retry must be a mapping, got {type(retry).__name__}")
+    return errs
+
+
+def find_tool_retry_blocks(node, path: str = "$"):
+    """Yield (path, kind, retry) for every mapping that carries both `kind`
+    and `retry` -- a tool definition, wherever it is nested (step `tool:`,
+    tool lists, loop bodies).  Policy rules (`do: retry`) have `retry` as a
+    value, not a key, so they are never matched."""
+    if isinstance(node, dict):
+        if "retry" in node and "kind" in node:
+            yield f"{path}.retry", node.get("kind"), node["retry"]
+        for k, v in node.items():
+            yield from find_tool_retry_blocks(v, f"{path}.{k}")
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from find_tool_retry_blocks(v, f"{path}[{i}]")
+
+
+def check_retry_blocks() -> bool:
+    import yaml
+    files = tracked("automation/*.yaml", "automation/**/*.yaml", "automation/*.yml", "automation/**/*.yml")
+    blocks, failures = 0, []
+    for f in files:
+        try:
+            docs = list(yaml.safe_load_all(open(f, encoding="utf-8")))
+        except yaml.YAMLError:
+            continue  # the yaml check reports parse errors
+        for d in docs:
+            for where, kind, retry in find_tool_retry_blocks(d):
+                blocks += 1
+                failures.extend(f"{f}: {where} (kind {kind}): {e}" for e in retry_block_errors(kind, retry))
+    print(f"   ({blocks} tool-level retry: blocks found)")
+    return report("retry-blocks", len(files), failures)
+
+
 def main() -> int:
     print("noetl/ops pre-merge validation (noetl/ai-meta#375)")
     results = {
         "yaml": check_yaml(),
         "charts": check_charts(),
+        "gateway-chart": check_gateway_chart(),
         "shell": check_shell(),
         "python": check_python(),
         "iap-shell": check_iap_shell(),
@@ -337,6 +627,7 @@ def main() -> int:
         "iap-state": check_iap_state(),
         "runbook-targets": check_runbook_targets(),
         "server-playbooks": check_server_playbooks(),
+        "retry-blocks": check_retry_blocks(),
     }
     print("\n" + "─" * 60)
     for name, ok in results.items():

@@ -51,6 +51,14 @@ workload:
   # NoETL server always stays internal (ClusterIP)
   gateway_public: true
 
+  # Gateway EHDB addresses (gateway v3.22+ needs both at startup).  This
+  # stack deploys NATS, not an EHDB writer, so there is no correct default:
+  # it is UNSUPPORTED for the current gateway until an EHDB writer is added
+  # (migrate-vs-retire is an owner decision, product-fix plan #1).  The gateway chart
+  # (>= 0.2.0) refuses to render while these are empty.
+  gateway_kv_addr: ""          # e.g. <ehdb-writer>:9107
+  gateway_event_feed_addr: ""  # e.g. <ehdb-writer>:9105
+
   # NoETL image configuration
   noetl_image_tag: latest
   gateway_image_tag: latest
@@ -146,6 +154,8 @@ workflow:
           echo "  docker_platform   - Docker build platform (default: linux/amd64)"
           echo "  gateway_public    - Expose Gateway as public LoadBalancer (default: true)"
           echo "                      NoETL server always stays internal (ClusterIP)"
+          echo "  gateway_kv_addr, gateway_event_feed_addr"
+          echo "                    - EHDB writer addresses; REQUIRED when deploy_gateway=true"
           echo ""
           echo "Deploy toggles (all default to true except gateway):"
           echo "  create_cluster, create_artifact_registry, build_images,"
@@ -1151,6 +1161,9 @@ workflow:
       kind: shell
       cmds:
         - |
+          # Fail the step if helm rejects the release (e.g. empty kvAddr/eventFeedAddr);
+          # otherwise the trailing `kubectl wait ... || true` masks the error.
+          set -e
           echo "Deploying NoETL Gateway..."
           echo "Gateway Public: {{ workload.gateway_public }}"
 
@@ -1175,6 +1188,9 @@ workflow:
             --set service.port=$SERVICE_PORT \
             --set-string env.noetlBaseUrl=http://noetl.noetl.svc.cluster.local:8082 \
             --set-string env.rustLog=info,gateway=debug \
+            --set-string env.authBypass=false \
+            --set-string env.kvAddr="{{ workload.gateway_kv_addr }}" \
+            --set-string env.eventFeedAddr="{{ workload.gateway_event_feed_addr }}" \
             --set ingress.enabled=false
           kubectl wait --for=condition=ready pod -l app=gateway -n gateway --timeout=180s || true
 
