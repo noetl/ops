@@ -69,6 +69,8 @@ workflow:
         escalate_to: "{{ workload.escalate_to }}"
       return_result: true
       result_step: persist_diagnosis
+      # triage model call plus an optional OpenAI/Claude escalation.
+      timeout: 600
     next:
       arcs:
         - step: end

@@ -397,6 +397,7 @@ workflow:
         vertex_model: "{{ workload.vertex_model }}"
       return_result: true
       result_step: vertex_generate_content
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -427,6 +428,8 @@ workflow:
           ollama_endpoint: "{{ workload.ollama_bridge_url }}"
       return_result: true
       result_step: ollama_chat_completion
+      # local/CPU Ollama inference can be slow on a cold model.
+      timeout: 300
     next:
       spec: { mode: exclusive }
       arcs:
@@ -778,6 +781,7 @@ workflow:
           cabin_class: economy
       return_result: true
       result_step: duffel_dispatch
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -801,6 +805,7 @@ workflow:
           adults: "{{ classify_intent.adults | default(1) }}"
       return_result: true
       result_step: amadeus_search_flights
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1035,6 +1040,7 @@ workflow:
           subType: AIRPORT,CITY
       return_result: true
       result_step: amadeus_search_locations
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1060,6 +1066,9 @@ workflow:
           items: "{{ amadeus_via_mcp_locations.data.items | default([]) }}"
       return_result: true
       result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1232,6 +1241,7 @@ workflow:
           checkOutDate: "{{ classify_intent.departureDate or '2026-07-15' }}"
       return_result: true
       result_step: amadeus_search_hotels
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1257,6 +1267,9 @@ workflow:
           items: "{{ amadeus_via_mcp_hotels.data.items | default([]) }}"
       return_result: true
       result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1443,6 +1456,7 @@ workflow:
           radius: 5
       return_result: true
       result_step: amadeus_search_activities
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1468,6 +1482,9 @@ workflow:
           items: "{{ amadeus_via_mcp_activities.data.items | default([]) }}"
       return_result: true
       result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:

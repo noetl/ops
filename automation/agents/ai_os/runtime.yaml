@@ -69,6 +69,10 @@ workflow:
           helm_release: "{{ workload.bridge.helm_release }}"
       return_result: true
       result_step: "{% if workload.verb == 'deploy' %}verify_reachability{% elif workload.verb == 'undeploy' %}delete_ollama{% else %}render_catalog_status{% endif %}"
+      # deploy waits up to 300 s for Ollama, pulls the model (minutes on a
+      # cold PVC), then waits up to 120 s for the bridge: the playbook tool's
+      # 180 s return_result default would fail a healthy deploy.
+      timeout: 1800
     next:
       arcs:
         - step: end

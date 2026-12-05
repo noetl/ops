@@ -268,12 +268,30 @@ RETIRED_FRAMEWORK = "framework: noetl is retired; use kind: playbook with return
 
 
 def _retired_framework_lines(text: str) -> list[int]:
-    """1-based line numbers carrying a live `framework: noetl` (block or flow
-    style, optionally quoted).  YAML comment lines are ignored."""
-    import re
-    pat = re.compile(r"""(?:^|[\s{,])framework\s*:\s*["']?noetl["']?\s*(?:[,}#]|$)""")
-    return [i for i, line in enumerate(text.split("\n"), 1)
-            if not line.lstrip().startswith("#") and pat.search(line)]
+    """1-based line numbers of every mapping entry whose key is `framework`
+    and whose value is the scalar `noetl`, judged on the PARSED YAML node graph
+    (any quoting, `!!str` tags, flow or block style, anchors) rather than on
+    the source text, so a block scalar that merely mentions the phrase is not
+    a hit.  A document that does not parse raises; the caller reports it."""
+    import yaml
+    hits: set[int] = set()
+    seen: set[int] = set()
+    stack = [n for n in yaml.compose_all(text, Loader=yaml.SafeLoader) if n is not None]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:  # aliases share node objects
+            continue
+        seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if (isinstance(key, yaml.ScalarNode) and isinstance(value, yaml.ScalarNode)
+                        and key.value.strip() == "framework"
+                        and value.value.strip().lower() == "noetl"):
+                    hits.add(key.start_mark.line + 1)
+                stack.extend((key, value))
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+    return sorted(hits)
 
 
 def check_retired_framework() -> bool:
@@ -281,22 +299,51 @@ def check_retired_framework() -> bool:
     worker's agent tool only knows claude / claude-code / remote, so such a step
     fails at dispatch.  Sub-playbook calls use `kind: playbook` with
     `return_result: true` (and an explicit `result_step`) instead."""
-    # Positive/negative controls, so a regex regression is a red build rather
-    # than a check that silently matches nothing.
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        print("── retired-framework: PyYAML is not installed; cannot validate")
+        return False
+    # Positive/negative controls, so a detector regression is a red build
+    # rather than a check that silently matches nothing.
     controls = {
-        "      framework: noetl\n": [1],
-        "  tool: { kind: agent, framework: 'noetl' }\n": [1],
-        "      # framework: noetl (retired)\n": [],
-        "      framework: noetl_v2\n": [],
-        "      framework: claude\n": [],
+        "tool:\n  framework: noetl\n": [2],
+        "tool: { kind: agent, framework: 'noetl' }\n": [1],
+        'tool: {"framework": noetl}\n': [1],
+        '"framework": noetl\n': [1],
+        "framework: !!str noetl\n": [1],
+        "framework: NoETL\n": [1],
+        "a: &t {framework: noetl}\nb: *t\n": [1],
+        "steps:\n  - tool:\n      kind: agent\n      framework: noetl\n": [4],
+        "doc: one\n---\nframework: noetl\n": [3],
+        "# framework: noetl (retired)\nx: 1\n": [],
+        "desc: |\n  framework: noetl is retired\n": [],
+        "desc: 'framework: noetl'\n": [],
+        "framework: noetl_v2\n": [],
+        "framework: claude\n": [],
+        "frameworks: noetl\n": [],
     }
-    failures = [f"self-test: {s.strip()!r} -> {_retired_framework_lines(s)}, want {want}"
-                for s, want in controls.items() if _retired_framework_lines(s) != want]
-    files = tracked("automation/*.yaml", "automation/*.yml")
+    failures = []
+    for s, want in controls.items():
+        try:
+            got = _retired_framework_lines(s)
+        except Exception as exc:
+            got = f"error: {exc}"
+        if got != want:
+            failures.append(f"self-test: {s!r} -> {got}, want {want}")
+    # Helm templates are Go-templated, not YAML (see check_yaml); no playbook
+    # lives in one, and helm lint covers them.
+    files = [f for f in tracked("automation/*.yaml", "automation/*.yml")
+             if not is_helm_template(f)]
     for f in files:
         with open(f, encoding="utf-8") as fh:
-            for ln in _retired_framework_lines(fh.read()):
-                failures.append(f"{f}:{ln}: {RETIRED_FRAMEWORK}")
+            try:
+                lines = _retired_framework_lines(fh.read())
+            except Exception as exc:
+                failures.append(f"{f}: cannot parse YAML: {str(exc).splitlines()[0]}")
+                continue
+        for ln in lines:
+            failures.append(f"{f}:{ln}: {RETIRED_FRAMEWORK}")
     return report("retired-framework", len(files), failures)
 
 
