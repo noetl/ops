@@ -154,10 +154,9 @@ ran no longer exists, so the bridge could not have been working.
   `http://ollama.noetl.svc.cluster.local:11434/api/chat` directly. An
   `ollama_endpoint` ending in `/jsonrpc` fails with
   "ollama-bridge retired; set ollama_endpoint to <ollama>/api/chat".
-- Troubleshoot and `mcp/model_backend.py` reach Ollama over the
-  playbook-as-MCP route
-  `{noetl_url}/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc`,
-  tool `chat_completion`, like the Vertex backends.
+- Troubleshoot (step `ollama_triage`) and `mcp/model_backend.py`
+  (transport `ollama_chat`) call Ollama's `/api/chat` directly; there is
+  no MCP hop for Ollama.
 - Travel: `ollama_bridge_url` is now `ollama_url`. The old key is still
   honoured, but only when it is not a `/jsonrpc` URL.
 - If a cluster still has a leftover `ollama-bridge` Deployment/Service

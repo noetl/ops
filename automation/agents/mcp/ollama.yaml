@@ -7,9 +7,9 @@ metadata:
     Ollama MCP backend for in-cluster local inference. It calls the
     Ollama server's native /api/chat endpoint directly and exposes the
     same chat_completion contract as automation/agents/mcp/vertex-ai, so
-    travel, troubleshoot and future agents can call Ollama through a
-    NoETL playbook hop (/api/mcp/playbook/automation/agents/mcp/ollama).
-    The old ollama-bridge JSON-RPC service is retired; a /jsonrpc
+    agents (e.g. travel) can call Ollama through a NoETL agent hop
+    (tool: agent, framework: noetl). Troubleshoot calls /api/chat
+    directly in its own ollama_triage step. The old ollama-bridge JSON-RPC service is retired; a /jsonrpc
     endpoint is rejected with a migration error.
   agent: true
   exposes_as_mcp: true

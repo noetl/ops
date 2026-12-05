@@ -31,10 +31,13 @@ workload:
   deploy_postgres: true
   deploy_nats: true
   deploy_clickhouse: true
-  deploy_noetl: false        # ⚠ RETIRED -- deploy_noetl helm-installed the deleted Python
-                             # chart automation/helm/noetl.  Setting this true now fails
-                             # the deploy_noetl step.  Deploy the Rust stack from
-                             # ci/manifests/noetl/ instead.  See product-fix plan #3.
+  deploy_noetl: true         # ⚠ RETIRED -- deploy_noetl helm-installed the deleted Python
+                             # chart automation/helm/noetl.  While this is true, action=deploy
+                             # refuses in the `start` step, before anything is provisioned,
+                             # so a default run never reports success without NoETL.
+                             # To provision dependencies only, pass --set deploy_noetl=false
+                             # explicitly and deploy NoETL from ci/manifests/noetl/ afterwards.
+                             # See product-fix plan #3.
   deploy_gateway: true
 
   # Build control - which images to build (only relevant when build_images=true)
@@ -96,6 +99,19 @@ workflow:
             echo "  --set action=deploy"
             exit 1
           fi
+          if [ "{{ workload.action }}" = "deploy" ]; then
+            case "{{ workload.deploy_noetl }}" in
+              true|True|TRUE|1|yes)
+                echo "ERROR: deploy_noetl=true, but this playbook can no longer deploy NoETL."
+                echo "  It helm-installed the retired PYTHON chart automation/helm/noetl, which has"
+                echo "  been deleted (product-fix plan #3). Nothing has been provisioned."
+                echo "  Deploy the Rust stack from ci/manifests/noetl/ (GKE / prod)."
+                echo "  To provision only the dependencies (cluster, Postgres, NATS, ClickHouse,"
+                echo "  Gateway) with this playbook, re-run with --set deploy_noetl=false."
+                exit 1
+                ;;
+            esac
+          fi
           echo "Components to deploy:"
           echo "  - GKE Cluster:        {{ workload.create_cluster }}"
           echo "  - Artifact Registry:  {{ workload.create_artifact_registry }}"
@@ -153,7 +169,9 @@ workflow:
           echo "Deploy toggles (all default to true except gateway):"
           echo "  create_cluster, create_artifact_registry, build_images,"
           echo "  deploy_postgres, deploy_nats, deploy_clickhouse"
-          echo "  deploy_noetl            - RETIRED, must stay false (deleted Python chart; product-fix plan #3)"
+          echo "  deploy_noetl            - RETIRED (deleted Python chart; product-fix plan #3)."
+          echo "                            Default true makes action=deploy refuse up front;"
+          echo "                            --set deploy_noetl=false provisions dependencies only."
           echo "  deploy_gateway          - Deploy Gateway (default: true)"
           echo "  init_noetl_schema       - Initialize NoETL schema (runs even if postgres exists)"
           echo ""
@@ -1227,8 +1245,12 @@ workflow:
         - |
           echo ""
           echo "==========================================="
-          echo " NoETL GKE Stack Deployed Successfully"
+          echo " GKE dependencies deployed -- NoETL NOT deployed"
           echo "==========================================="
+          echo ""
+          echo "NoETL itself was NOT installed (deploy_noetl=false; the Python chart path"
+          echo "is retired, product-fix plan #3). Deploy the Rust stack next:"
+          echo "  kubectl apply the manifests under ci/manifests/noetl/"
           echo ""
           echo "Project:    {{ workload.project_id }}"
           echo "Cluster:    {{ workload.cluster_name }}"

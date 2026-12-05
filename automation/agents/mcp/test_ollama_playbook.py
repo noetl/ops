@@ -18,6 +18,7 @@ import os
 import sys
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import yaml
@@ -236,26 +237,191 @@ class TroubleshootResolverAgrees(unittest.TestCase):
         args.update(over)
         return run_python_step(step["tool"]["code"], args)
 
-    def test_default_is_ollama_playbook_mcp_route(self):
+    def test_default_is_direct_ollama_chat(self):
         got = self._inline()
         self.assertEqual(got["server"], "mcp/ollama")
-        self.assertEqual(
-            got["endpoint"],
-            self.NOETL_URL + "/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc",
-        )
-        self.assertEqual(got["tool"], "chat_completion")
+        self.assertEqual(got["endpoint"], "http://ollama.noetl.svc.cluster.local:11434/api/chat")
+        self.assertEqual(got["transport"], "ollama_chat")
         self.assertEqual(got["source_hint"], "ollama")
+        self.assertNotIn("/api/mcp", got["endpoint"])
 
     def test_matches_model_backend(self):
-        for server in ("", "mcp/ollama", "mcp/vertex-ai", "mcp/vertex-ai-stub"):
-            inline = self._inline(triage_mcp_server=server)
-            mod = resolve_model_backend(server=server, noetl_url=self.NOETL_URL, env={})
-            for k in ("server", "endpoint", "tool", "model", "source_hint"):
-                self.assertEqual(inline[k], mod[k], f"{k} for server={server!r}")
+        cases = [
+            {"triage_mcp_server": s, "triage_mcp_endpoint": e}
+            for s in ("", "mcp/ollama", "mcp/vertex-ai", "mcp/vertex-ai-stub", "mcp/custom")
+            for e in ("", "http://override/x")
+        ]
+        for case in cases:
+            inline = self._inline(**case)
+            mod = resolve_model_backend(
+                server=case["triage_mcp_server"], endpoint=case["triage_mcp_endpoint"],
+                noetl_url=self.NOETL_URL, env={},
+            )
+            for k in ("server", "endpoint", "tool", "transport", "model", "source_hint"):
+                self.assertEqual(inline[k], mod[k], f"{k} for {case!r}")
 
-    def test_child_unwrap_accepts_ollama_step(self):
+    def test_transport_routes_to_the_matching_step(self):
+        doc, step = _step(TROUBLESHOOT, "resolve_triage_backend")
+        arcs = step["next"]["arcs"]
+        self.assertEqual(step["next"]["spec"]["mode"], "exclusive")
+        self.assertEqual(arcs[0]["step"], "mcp_triage")
+        self.assertIn("transport == 'mcp'", arcs[0]["when"])
+        self.assertEqual(arcs[-1], {"step": "ollama_triage"})
+        steps = {st["step"]: st for st in doc["workflow"]}
+        self.assertEqual(steps["ollama_triage"]["tool"]["kind"], "python")
+        self.assertEqual(steps["mcp_triage"]["tool"]["kind"], "mcp")
+        _, parse = _step(TROUBLESHOOT, "parse_ollama_response")
+        triage_arg = parse["tool"]["args"]["triage"]
+        self.assertIn("ollama_triage", triage_arg)
+        self.assertIn("mcp_triage", triage_arg)
+
+
+class _FakeResp:
+    def __init__(self, body):
+        self._b = json.dumps(body).encode("utf-8")
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class TroubleshootDirectOllamaStep(unittest.TestCase):
+    """Step ollama_triage POSTs to Ollama /api/chat itself (no MCP hop)."""
+
+    @classmethod
+    def setUpClass(cls):
+        _, step = _step(TROUBLESHOOT, "ollama_triage")
+        cls.code = step["tool"]["code"]
+        cls.system = step["tool"]["args"]["system"]
+
+    def _run(self, endpoint="http://ollama.noetl.svc.cluster.local:11434/api/chat", reply=None, raises=None):
+        sent = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.append({"url": req.full_url, "body": json.loads(req.data.decode("utf-8"))})
+            if raises:
+                raise raises
+            return _FakeResp(reply)
+
+        args = {"endpoint": endpoint, "model": "gemma3:4b", "temperature": 0.1,
+                "user_content": '{"failed_step":"x"}', "system": self.system}
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            return run_python_step(self.code, args), sent
+
+    def test_payload_and_envelope(self):
+        result, sent = self._run(reply={
+            "model": "gemma3:4b",
+            "message": {"role": "assistant", "content": ' {"category":"auth","confidence":0.9} '},
+            "done": True, "prompt_eval_count": 5, "eval_count": 3,
+        })
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["url"], "http://ollama.noetl.svc.cluster.local:11434/api/chat")
+        body = sent[0]["body"]
+        self.assertEqual(body["model"], "gemma3:4b")
+        self.assertFalse(body["stream"])
+        self.assertEqual(body["options"], {"temperature": 0.1})
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])
+        self.assertEqual(body["messages"][1]["content"], '{"failed_step":"x"}')
+        self.assertEqual(result["content"][0]["text"], '{"category":"auth","confidence":0.9}')
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["_meta"]["usage"], {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8})
+
+    def test_bridge_endpoint_rejected_without_request(self):
+        result, sent = self._run(endpoint="http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc")
+        self.assertEqual(sent, [])
+        self.assertTrue(result["isError"])
+        self.assertIn("ollama-bridge retired", result["_meta"]["error"])
+        self.assertEqual(result["content"][0]["text"], "")
+
+    def test_unreachable_yields_empty_text_and_error(self):
+        result, _ = self._run(raises=OSError("connection refused"))
+        self.assertTrue(result["isError"])
+        self.assertIn("connection refused", result["_meta"]["error"])
+        self.assertEqual(result["content"][0]["text"], "")
+
+
+class TroubleshootParsesRealMcpEnvelope(unittest.TestCase):
+    """parse_ollama_response against the envelope the Rust MCP server emits
+    (handlers/mcp_server.rs tool_result / finished_result): content[0].text
+    is the selected step value serialised, structuredContent the object,
+    _meta has "noetl/execution_id" and "noetl/status"."""
+
+    NOETL_URL = "http://noetl.test:8082"
+    DIAG = {"category": "auth", "confidence": 0.92, "root_cause": "bad token",
+            "suggested_action": "rotate", "user_message": "Login failed."}
+
+    @classmethod
+    def setUpClass(cls):
         _, step = _step(TROUBLESHOOT, "parse_ollama_response")
-        self.assertIn('"ollama_chat_completion"', step["tool"]["code"])
+        cls.code = (step["tool"]["code"]
+                    .replace("{{ workload.noetl_url }}", cls.NOETL_URL)
+                    .replace("{{ resolve_triage_backend.model }}", "gemini-2.5-flash")
+                    .replace("{{ resolve_triage_backend.source_hint }}", "vertex-ai"))
+
+    def _parse(self, triage, child_doc=None):
+        calls = []
+
+        def fake_urlopen(url, timeout=None):
+            calls.append(url)
+            if child_doc is None:
+                raise AssertionError("unexpected child fetch")
+            return _FakeResp(child_doc)
+
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            return run_python_step(self.code, {"triage": triage}), calls
+
+    def test_structured_content_with_text_is_unwrapped(self):
+        selected = {"status": "ok", "text": json.dumps(self.DIAG),
+                    "_meta": {"backend": "vertex-ai", "usage": {"total_tokens": 9}}}
+        envelope = {
+            "content": [{"type": "text", "text": json.dumps(selected)}],
+            "isError": False,
+            "_meta": {"noetl/execution_id": "123456789012345678", "noetl/status": "COMPLETED"},
+            "structuredContent": selected,
+        }
+        result, calls = self._parse(envelope)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["category"], "auth")
+        self.assertAlmostEqual(result["confidence"], 0.92)
+        self.assertEqual(result["_meta"]["noetl/execution_id"], "123456789012345678")
+        self.assertEqual(result["_meta"]["usage"], {"total_tokens": 9})
+
+    def test_server_execution_id_key_triggers_child_fetch(self):
+        # Selected value without a usable text (e.g. the terminal noop step):
+        # fall back to the child execution's generation step.
+        envelope = {
+            "content": [{"type": "text", "text": '{"status":"ok"}'}],
+            "isError": False,
+            "_meta": {"noetl/execution_id": "42", "noetl/status": "COMPLETED"},
+            "structuredContent": {"status": "ok"},
+        }
+        child = {"events": [{
+            "node_name": "vertex_generate_content", "event_type": "call.done",
+            "result": {"context": {"text": json.dumps(self.DIAG), "usage": {"total_tokens": 7}}},
+        }]}
+        result, calls = self._parse(envelope, child_doc=child)
+        self.assertEqual(calls, [self.NOETL_URL + "/api/executions/42"])
+        self.assertEqual(result["category"], "auth")
+        self.assertEqual(result["_meta"]["usage"], {"total_tokens": 7})
+
+    def test_direct_ollama_envelope(self):
+        envelope = {"status": "ok", "content": [{"type": "text", "text": json.dumps(self.DIAG)}],
+                    "isError": False, "_meta": {"backend": "ollama"}}
+        result, calls = self._parse(envelope)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["category"], "auth")
+
+    def test_direct_ollama_failure_forces_escalation(self):
+        envelope = {"status": "ok", "content": [{"type": "text", "text": ""}],
+                    "isError": True, "_meta": {"backend": "ollama", "error": "down"}}
+        result, _ = self._parse(envelope)
+        self.assertEqual(result["confidence"], 0.0)
+        self.assertEqual(result["category"], "unknown")
 
 
 if __name__ == "__main__":

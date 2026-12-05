@@ -25,19 +25,20 @@ from model_backend import (  # noqa: E402
 )
 
 NOETL_URL = "http://noetl-server.noetl.svc.cluster.local:8082"
-LEGACY_KEYS = ("status", "server", "endpoint", "tool", "model", "source_hint")
+LEGACY_KEYS = ("status", "server", "endpoint", "tool", "transport", "model", "source_hint")
 
 
 def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_mcp_tool, noetl_url):
     """Verbatim copy of the resolver that ships inline in
     ``automation/agents/troubleshoot/diagnose_execution.yaml``
     (step ``resolve_triage_backend``). Kept as a frozen oracle; do not
-    "improve" it. Updated once, deliberately, for product-fix plan #3: the Ollama
-    branch moved off the retired ollama-bridge JSON-RPC service onto the
-    ``mcp/ollama`` playbook-as-MCP route (tool ``chat_completion``)."""
+    "improve" it. Updated once, deliberately, for product-fix plan #3: the
+    retired ollama-bridge JSON-RPC URL became Ollama's native ``/api/chat``
+    (called directly, transport ``ollama_chat``), and a custom server with an
+    explicit endpoint is called over MCP with tool ``chat_completion``."""
     DEFAULT_SERVER_ = "mcp/ollama"
     DEFAULT_MODEL_ = "gemma3:4b"
-    DEFAULT_OLLAMA_PLAYBOOK_PATH_ = "automation/agents/mcp/ollama"
+    DEFAULT_OLLAMA_ENDPOINT_ = "http://ollama.noetl.svc.cluster.local:11434/api/chat"
     VERTEX_STUB_SERVER_ = "mcp/vertex-ai-stub"
     VERTEX_AI_SERVER_ = "mcp/vertex-ai"
 
@@ -54,17 +55,23 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
     elif server == VERTEX_AI_SERVER_:
         endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp/playbook/automation/agents/mcp/vertex-ai/jsonrpc")
         tool = tool or "chat_completion"
+    elif server == DEFAULT_SERVER_ or not endpoint:
+        endpoint = endpoint or DEFAULT_OLLAMA_ENDPOINT_
+        tool = tool or "chat"
     else:
-        endpoint = endpoint or (
-            _s(noetl_url).rstrip("/")
-            + "/api/mcp/playbook/" + DEFAULT_OLLAMA_PLAYBOOK_PATH_ + "/jsonrpc"
-        )
         tool = tool or "chat_completion"
+    transport = (
+        "mcp"
+        if server in (VERTEX_STUB_SERVER_, VERTEX_AI_SERVER_)
+        or (server != DEFAULT_SERVER_ and _s(triage_mcp_endpoint))
+        else "ollama_chat"
+    )
     return {
         "status": "ok",
         "server": server,
         "endpoint": endpoint,
         "tool": tool,
+        "transport": transport,
         "model": model,
         "source_hint": ("vertex-stub" if server == VERTEX_STUB_SERVER_
                         else "vertex-ai" if server == VERTEX_AI_SERVER_ else "ollama"),
@@ -78,15 +85,13 @@ class DefaultIsUnchanged(unittest.TestCase):
         got = resolve_model_backend(noetl_url=NOETL_URL, env={})
         self.assertEqual(got["server"], DEFAULT_SERVER)
         self.assertEqual(got["model"], DEFAULT_MODEL)
-        self.assertEqual(
-            got["endpoint"],
-            NOETL_URL + "/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc",
-        )
-        self.assertEqual(got["tool"], "chat_completion")
+        self.assertEqual(got["endpoint"], DEFAULT_OLLAMA_ENDPOINT)
+        self.assertEqual(got["tool"], "chat")
+        self.assertEqual(got["transport"], "ollama_chat")
         self.assertEqual(got["source_hint"], "ollama")
 
     def test_differential_against_frozen_oracle(self):
-        servers = [None, "", "mcp/ollama", "mcp/vertex-ai", "mcp/vertex-ai-stub"]
+        servers = [None, "", "mcp/ollama", "mcp/vertex-ai", "mcp/vertex-ai-stub", "mcp/custom"]
         models = [None, "", "gemma3:4b", "gemini-2.5-flash"]
         endpoints = [None, "", "http://override/x"]
         tools = [None, "", "chat", "chat_completion"]
@@ -109,33 +114,31 @@ class DefaultIsUnchanged(unittest.TestCase):
         print(f"\n    differential cases checked: {checked}")
 
 
-class OllamaUsesPlaybookMcpRoute(unittest.TestCase):
-    """product-fix plan #3: Ollama is reached through the mcp/ollama playbook, never
-    the retired ollama-bridge JSON-RPC service."""
+class OllamaIsCalledDirectly(unittest.TestCase):
+    """product-fix plan #3: Ollama is called on its native /api/chat, never
+    through the retired ollama-bridge or a (non-existent) playbook MCP URL."""
 
-    def test_ollama_mirrors_vertex_route_shape(self):
-        ollama = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "ollama"})
-        vertex = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "vertex"})
-        self.assertEqual(ollama["tool"], vertex["tool"])
-        self.assertEqual(
-            ollama["endpoint"].replace("/mcp/ollama/", "/mcp/vertex-ai/"),
-            vertex["endpoint"],
-        )
-
-    def test_no_bridge_url_anywhere_in_default_resolution(self):
+    def test_default_is_native_ollama_chat(self):
         got = resolve_model_backend(noetl_url=NOETL_URL, env={})
+        self.assertEqual(got["endpoint"], "http://ollama.noetl.svc.cluster.local:11434/api/chat")
         self.assertNotIn("ollama-bridge", got["endpoint"])
-        self.assertNotIn(":8765", got["endpoint"])
+        self.assertNotIn("/api/mcp", got["endpoint"])
+        self.assertNotIn("jsonrpc", got["endpoint"])
 
-    def test_trailing_slash_on_noetl_url(self):
-        got = resolve_model_backend(noetl_url=NOETL_URL + "/", env={})
-        self.assertEqual(
-            got["endpoint"],
-            NOETL_URL + "/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc",
-        )
+    def test_flag_ollama_is_direct(self):
+        got = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "ollama"})
+        self.assertEqual(got["transport"], "ollama_chat")
+        self.assertEqual(got["endpoint"], DEFAULT_OLLAMA_ENDPOINT)
 
-    def test_default_ollama_server_points_at_native_chat_api(self):
-        self.assertTrue(DEFAULT_OLLAMA_ENDPOINT.endswith(":11434/api/chat"))
+    def test_custom_server_with_endpoint_uses_mcp(self):
+        got = resolve_model_backend(server="mcp/custom", endpoint="http://x/mcp", env={})
+        self.assertEqual(got["transport"], "mcp")
+        self.assertEqual(got["tool"], "chat_completion")
+
+    def test_custom_server_without_endpoint_falls_back_to_ollama(self):
+        got = resolve_model_backend(server="mcp/custom", env={})
+        self.assertEqual(got["transport"], "ollama_chat")
+        self.assertEqual(got["endpoint"], DEFAULT_OLLAMA_ENDPOINT)
 
 
 class FlagSelectsBackend(unittest.TestCase):
