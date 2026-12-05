@@ -66,8 +66,8 @@ workload:
     - latitude: decimal degrees for activities (or null)
     - longitude: decimal degrees for activities (or null)
     Use null for fields that don't apply.
-  # Secret-manager paths. read_llm_secrets reads these at runtime
-  # via Workload Identity (same pattern as mcp/stripe.yaml). The Python
+  # Secret-manager paths. The classifier steps read these at runtime
+  # via Workload Identity, inside the step that makes the LLM call (same pattern as mcp/stripe.yaml). The Python
   # classifier selects the effective provider and falls back cleanly
   # when Anthropic is requested but its token is empty.
   openai_secret_path: projects/1014428265962/secrets/openai-api-key/versions/1
@@ -76,8 +76,9 @@ workload:
   amadeus_secret_path: projects/1014428265962/secrets/api-secret-test-api-amadeus-com/versions/1
 
 
-# No keychain wallet. OpenAI / Anthropic keys are resolved in
-# read_llm_secrets (Workload-Identity GSM read). Amadeus credentials
+# No keychain wallet. OpenAI / Anthropic keys are read inside the step
+# that uses them (Workload-Identity GSM read in classify_via_http_provider
+# and in classify_intent's OpenAI fallback), never via a step result. Amadeus credentials
 # are not read here: this playbook calls automation/agents/mcp/amadeus,
 # which mints its own token. The unused amadeus keychain entries are
 # removed rather than re-implemented.
@@ -105,13 +106,31 @@ workflow:
     next:
       spec: { mode: exclusive }
       arcs:
-        - step: read_llm_secrets
+        - step: classify_via_vertex_mcp
+          when: "{{ workload.ai_provider == 'vertex-ai' }}"
+        - step: classify_via_ollama_mcp
+          when: "{{ workload.ai_provider == 'ollama' }}"
+        - step: classify_via_http_provider
+          when: "{{ workload.ai_provider in ['openai', 'anthropic'] or workload.ai_provider == '' or workload.ai_provider is none }}"
 
-  - step: read_llm_secrets
-    desc: Read OpenAI and Anthropic API keys from GSM via Workload Identity
+  # ---------------------------------------------------------------------
+  # 2a. Intent classification — OpenAI + Anthropic HTTP providers.
+  #
+  # Provider switching happens inside this Python step, not through
+  # Jinja conditionals on URL/headers/body. Keys are read from
+  # GSM (Workload Identity) at the top of this same step. Then choose request
+  # shape and response unwrap in normal code.
+  # ---------------------------------------------------------------------
+  - step: classify_via_http_provider
+    desc: Classify intent via OpenAI or Anthropic; extract structured params
     tool:
       kind: python
       input:
+        query: "{{ workload.query }}"
+        requested_provider: "{{ workload.ai_provider }}"
+        system_prompt: "{{ workload.classifier_system_prompt }}"
+        openai_model: "{{ workload.openai_model }}"
+        anthropic_model: "{{ workload.anthropic_model }}"
         openai_secret_path: "{{ workload.openai_secret_path }}"
         anthropic_secret_path: "{{ workload.anthropic_secret_path }}"
       code: |
@@ -120,19 +139,19 @@ workflow:
         import urllib.error
         import urllib.request
 
-        METADATA_TOKEN_URL = (
+        _GSM_METADATA_TOKEN_URL = (
             "http://metadata.google.internal/computeMetadata/v1/"
             "instance/service-accounts/default/token"
         )
 
-        def _text(value, default=""):
+        def _gsm_text(value, default=""):
             value = default if value is None else value
             return str(value).strip()
 
-        def _metadata_token():
+        def _gsm_metadata_token():
             # Same library-free WI mint as mcp/stripe.yaml (noetl/ai-meta#137).
             req = urllib.request.Request(
-                METADATA_TOKEN_URL,
+                _GSM_METADATA_TOKEN_URL,
                 headers={"Metadata-Flavor": "Google"},
                 method="GET",
             )
@@ -154,7 +173,7 @@ workflow:
                 raise RuntimeError("metadata token endpoint returned no access_token")
             return token
 
-        def _extract_secret_value(raw):
+        def _gsm_extract_secret_value(raw):
             # Bare key, {"token"|"api_key": ...}, or {"data": {...}}. Never logged.
             s = "" if raw is None else str(raw).strip()
             if not s.startswith("{"):
@@ -173,14 +192,14 @@ workflow:
                     return str(obj[key]).strip()
             return ""
 
-        def _access_secret(resource):
-            name = _text(resource)
+        def _gsm_access_secret(resource):
+            name = _gsm_text(resource)
             if not name:
                 return "", "empty secret path"
             if not name.endswith(":access"):
                 name = name + ":access"
             try:
-                token = _metadata_token()
+                token = _gsm_metadata_token()
                 req = urllib.request.Request(
                     f"https://secretmanager.googleapis.com/v1/{name}",
                     headers={"Authorization": f"Bearer {token}"},
@@ -198,55 +217,27 @@ workflow:
             if not encoded:
                 return "", "secret has no payload data"
             raw = base64.b64decode(encoded).decode("utf-8").strip()
-            return _extract_secret_value(raw), ""
+            return _gsm_extract_secret_value(raw), ""
 
-        # Missing/unreadable keys become empty strings so the classifier can
-        # fall back (same as the old keychain.* | default('') templates).
-        # Notes are error classes only — never secret material.
-        openai_api_key, openai_note = _access_secret(openai_secret_path)
-        anthropic_api_key, anthropic_note = _access_secret(anthropic_secret_path)
-        result = {
-            "ok": True,
-            "openai_api_key": openai_api_key or "",
-            "anthropic_api_key": anthropic_api_key or "",
-            "openai_present": bool(openai_api_key),
-            "anthropic_present": bool(anthropic_api_key),
-            "openai_note": openai_note,
-            "anthropic_note": anthropic_note,
-            "summary": "llm secrets read",
-        }
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "_GSM_METADATA_TOKEN_URL": _GSM_METADATA_TOKEN_URL,
+            "_gsm_text": _gsm_text,
+            "_gsm_metadata_token": _gsm_metadata_token,
+            "_gsm_extract_secret_value": _gsm_extract_secret_value,
+            "_gsm_access_secret": _gsm_access_secret,
+        })
 
-    next:
-      spec: { mode: exclusive }
-      arcs:
-        - step: classify_via_vertex_mcp
-          when: "{{ workload.ai_provider == 'vertex-ai' }}"
-        - step: classify_via_ollama_mcp
-          when: "{{ workload.ai_provider == 'ollama' }}"
-        - step: classify_via_http_provider
-          when: "{{ workload.ai_provider in ['openai', 'anthropic'] or workload.ai_provider == '' or workload.ai_provider is none }}"
+        # The key is read in the same step that uses it. Missing/unreadable keys become
+        # empty strings so the classifier can fall back (same as the old keychain.* |
+        # default('') templates); nothing secret is returned in a step result.
+        openai_api_key, _openai_key_note = _gsm_access_secret(openai_secret_path)
+        anthropic_api_key, _anthropic_key_note = _gsm_access_secret(anthropic_secret_path)
 
-  # ---------------------------------------------------------------------
-  # 2a. Intent classification — OpenAI + Anthropic HTTP providers.
-  #
-  # Provider switching happens inside this Python step, not through
-  # Jinja conditionals on URL/headers/body. Tokens come from
-  # read_llm_secrets (Workload-Identity GSM read). Then choose request
-  # shape and response unwrap in normal code.
-  # ---------------------------------------------------------------------
-  - step: classify_via_http_provider
-    desc: Classify intent via OpenAI or Anthropic; extract structured params
-    tool:
-      kind: python
-      input:
-        query: "{{ workload.query }}"
-        requested_provider: "{{ workload.ai_provider }}"
-        system_prompt: "{{ workload.classifier_system_prompt }}"
-        openai_model: "{{ workload.openai_model }}"
-        anthropic_model: "{{ workload.anthropic_model }}"
-        openai_api_key: "{{ read_llm_secrets.openai_api_key | default('') }}"
-        anthropic_api_key: "{{ read_llm_secrets.anthropic_api_key | default('') }}"
-      code: |
         import json
         import re
         import urllib.error
@@ -528,8 +519,110 @@ workflow:
         ollama_result: "{{ classify_via_ollama_mcp | default({}) }}"
         system_prompt: "{{ workload.classifier_system_prompt }}"
         openai_model: "{{ workload.openai_model }}"
-        openai_api_key: "{{ read_llm_secrets.openai_api_key | default('') }}"
+        openai_secret_path: "{{ workload.openai_secret_path }}"
       code: |
+        import base64
+        import json
+        import urllib.error
+        import urllib.request
+
+        _GSM_METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
+        )
+
+        def _gsm_text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _gsm_metadata_token():
+            # Same library-free WI mint as mcp/stripe.yaml (noetl/ai-meta#137).
+            req = urllib.request.Request(
+                _GSM_METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _gsm_extract_secret_value(raw):
+            # Bare key, {"token"|"api_key": ...}, or {"data": {...}}. Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "api_key", "key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _gsm_access_secret(resource):
+            name = _gsm_text(resource)
+            if not name:
+                return "", "empty secret path"
+            if not name.endswith(":access"):
+                name = name + ":access"
+            try:
+                token = _gsm_metadata_token()
+                req = urllib.request.Request(
+                    f"https://secretmanager.googleapis.com/v1/{name}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                return "", f"secret manager access HTTP {exc.code}"
+            except urllib.error.URLError as exc:
+                return "", f"secret manager unreachable ({getattr(exc, 'reason', exc)})"
+            except Exception as exc:
+                return "", f"secret read failed ({type(exc).__name__})"
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                return "", "secret has no payload data"
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            return _gsm_extract_secret_value(raw), ""
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "_GSM_METADATA_TOKEN_URL": _GSM_METADATA_TOKEN_URL,
+            "_gsm_text": _gsm_text,
+            "_gsm_metadata_token": _gsm_metadata_token,
+            "_gsm_extract_secret_value": _gsm_extract_secret_value,
+            "_gsm_access_secret": _gsm_access_secret,
+        })
+
+        # The key is read in the same step that uses it. Missing/unreadable keys become
+        # empty strings so the classifier can fall back (same as the old keychain.* |
+        # default('') templates); nothing secret is returned in a step result.
+
         import json
         import os
         import re
@@ -614,7 +707,7 @@ workflow:
 
         def _openai_text(
             query=query,
-            openai_api_key=openai_api_key,
+            openai_secret_path=openai_secret_path,
             openai_model=openai_model,
             system_prompt=system_prompt,
             _post_json=_post_json,
@@ -627,6 +720,9 @@ workflow:
                     {"role": "user", "content": query},
                 ],
             }
+            # Read the key here, in the same step as the OpenAI call (fallback
+            # path only); it never leaves this step.
+            openai_api_key, _ = _gsm_access_secret(openai_secret_path)
             data = _post_json(
                 "https://api.openai.com/v1/chat/completions",
                 {
