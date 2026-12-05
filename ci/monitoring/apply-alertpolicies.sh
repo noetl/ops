@@ -95,8 +95,13 @@ def desired(pol):
         body['severity'] = pol['severity']
     if pol.get('priority'):
         body['userLabels'] = {"priority": pol['priority']}
-    if pol.get('notificationPrompts'):
-        body['alertStrategy'] = {"notificationPrompts": pol['notificationPrompts']}
+    # Always send alertStrategy. The updateMask includes alertStrategy, and a
+    # PATCH that names a field in the mask but omits it from the body CLEARS it.
+    # Cloud Monitoring then defaults to opened-only notifications, dropping
+    # resolve mails. Absent notificationPrompts in the JSON means the documented
+    # default ["OPENED","CLOSED"], not "leave unset".
+    prompts = pol.get('notificationPrompts') or ["OPENED", "CLOSED"]
+    body['alertStrategy'] = {"notificationPrompts": prompts}
     return body
 
 def view(p):
