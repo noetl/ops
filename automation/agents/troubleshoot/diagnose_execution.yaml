@@ -539,9 +539,10 @@ workflow:
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
       # Retry audit (product-fix plan #8): this POST is a stateless LLM
-      # completion -- it starts nothing and writes nothing, so a retry costs at
-      # most one extra ~1k-token call. Retry stays, limited to 429/5xx (a 4xx
-      # is our bug and is not retried); max_attempts = total tries.
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried).
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]
@@ -650,9 +651,10 @@ workflow:
               First-pass classification (low confidence):
               {{ parse_ollama_response | tojson }}
       # Retry audit (product-fix plan #8): this POST is a stateless LLM
-      # completion -- it starts nothing and writes nothing, so a retry costs at
-      # most one extra ~1k-token call. Retry stays, limited to 429/5xx (a 4xx
-      # is our bug and is not retried); max_attempts = total tries.
+      # completion -- it starts nothing and writes nothing, so retries only
+      # cost money: max_attempts 3 (= total tries) allows up to two extra
+      # billable ~1k-token completions. Retry stays, limited to 429/5xx (a 4xx
+      # is our bug and is not retried).
       retry:
         max_attempts: 3
         retry_on_status: [429, 500, 502, 503, 504]

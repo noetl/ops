@@ -310,12 +310,28 @@ def _retry_f64(v):
     return n if math.isfinite(n) and n >= 0 else None
 
 
+U64_MAX = 2**64 - 1
+
+
 def _retry_u64(v):
-    """A non-negative integer; integral floats and numeric strings count."""
+    """A non-negative integer that fits a u64; integral floats and numeric
+    strings count.  Mirrors the server's `retry_u64` (catalog.rs): an in-range
+    integer is taken as is, anything else must be an integral finite number
+    `<= u64::MAX as f64` (which is 2**64 after rounding; the Rust cast then
+    saturates to u64::MAX)."""
     if isinstance(v, int) and not isinstance(v, bool):
-        return v if v >= 0 else None
+        if 0 <= v <= U64_MAX:
+            return v
+        if v < 0:
+            return None
+        try:  # an over-range YAML integer is read as a float by the server
+            v = float(v)
+        except OverflowError:
+            return None
     n = _retry_f64(v)
-    return int(n) if n is not None and n == int(n) else None
+    if n is None or n != int(n) or n > float(U64_MAX):
+        return None
+    return min(int(n), U64_MAX)
 
 
 def _retry_list(v) -> list:

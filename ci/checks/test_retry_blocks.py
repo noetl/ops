@@ -85,6 +85,25 @@ class RetryBlockRejected(unittest.TestCase):
         self.assertRejected({"max_delay": "soon"}, "non-negative number")
         self.assertRejected({"max_attempts": True}, "non-negative integer")
 
+    def test_u64_upper_bound_matches_server(self):
+        # server catalog.rs `retry_u64`: in-range ints as is, else an integral
+        # finite number <= u64::MAX as f64.
+        self.assertEqual(errs({"max_attempts": validate.U64_MAX}), [])
+        self.assertEqual(errs({"max_delay_ms": "18446744073709551615"}), [])
+        for key in ("max_attempts", "max_retries", "initial_delay_ms", "max_delay_ms"):
+            self.assertRejected({key: 1e100}, "non-negative integer")
+            self.assertRejected({key: "1e100"}, "non-negative integer")
+            self.assertRejected({key: 10**400}, "non-negative integer")
+        self.assertRejected({"retry_on_status": [1e100]}, "HTTP status codes")
+
+    def test_retry_u64_helper(self):
+        u = validate._retry_u64
+        self.assertEqual(u(validate.U64_MAX), validate.U64_MAX)
+        self.assertEqual(u(3.0), 3)
+        self.assertIsNone(u(1e20))  # > u64::MAX as f64
+        self.assertIsNone(u(float("inf")))
+        self.assertIsNone(u(-1))
+
     def test_forbidden_kinds_rejected(self):
         for kind in ("playbook", "playbooks", "agent", "Agent"):
             self.assertRejected({"max_attempts": 2}, f"kind '{kind}'", kind=kind)
