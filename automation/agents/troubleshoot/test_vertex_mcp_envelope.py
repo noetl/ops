@@ -130,5 +130,106 @@ class BackendsAreCallableThroughApiMcp(unittest.TestCase):
         self.assertNotIn("vertex_region", _step(_doc(DIAG), "mcp_triage")["tool"]["arguments"])
 
 
+def _run_resolver(env=None, **over):
+    """Run the inline resolve_triage_backend step the way the worker does."""
+    import os
+    args = {
+        "triage_mcp_server": "mcp/vertex-ai",
+        "triage_model": "gemma3:4b",
+        "triage_mcp_endpoint": "",
+        "triage_mcp_tool": "",
+        "triage_vertex_project": "",
+        "noetl_url": "http://noetl.invalid:8082",
+    }
+    args.update(over)
+    code = _step(_doc(DIAG), "resolve_triage_backend")["tool"]["code"]
+    saved = {k: os.environ.get(k) for k in (env or {})}
+    saved.setdefault("GOOGLE_CLOUD_PROJECT", os.environ.get("GOOGLE_CLOUD_PROJECT"))
+    try:
+        os.environ.pop("GOOGLE_CLOUD_PROJECT", None)
+        os.environ.update(env or {})
+        ns = dict(args)
+        exec(code, ns)
+        return ns["result"]
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+class VertexProjectAndModel(unittest.TestCase):
+    def test_vertex_never_gets_the_ollama_default_model(self):
+        r = _run_resolver()
+        self.assertEqual(r["model"], "")
+        self.assertEqual(r["source_hint"], "vertex-ai")
+        stub = _run_resolver(triage_mcp_server="mcp/vertex-ai-stub")
+        self.assertEqual(stub["model"], "")
+
+    def test_explicit_gemini_model_is_honoured(self):
+        self.assertEqual(_run_resolver(triage_model="gemini-2.5-pro")["model"], "gemini-2.5-pro")
+
+    def test_ollama_default_model_is_unchanged(self):
+        r = _run_resolver(triage_mcp_server="mcp/ollama")
+        self.assertEqual(r["model"], "gemma3:4b")
+        self.assertEqual(r["transport"], "ollama_chat")
+        self.assertEqual(r["vertex_project"], "")
+
+    def test_project_comes_from_the_workload_then_the_worker_env(self):
+        self.assertEqual(_run_resolver(triage_vertex_project=" proj-a ")["vertex_project"], "proj-a")
+        self.assertEqual(
+            _run_resolver(triage_vertex_project="proj-a", env={"GOOGLE_CLOUD_PROJECT": "proj-env"})["vertex_project"],
+            "proj-a",
+        )
+        self.assertEqual(
+            _run_resolver(env={"GOOGLE_CLOUD_PROJECT": "proj-env"})["vertex_project"], "proj-env"
+        )
+        self.assertEqual(_run_resolver()["vertex_project"], "")
+
+    def test_other_backends_never_carry_a_project(self):
+        for server in ("mcp/vertex-ai-stub", "mcp/ollama"):
+            r = _run_resolver(triage_mcp_server=server, triage_vertex_project="proj-a")
+            self.assertEqual(r["vertex_project"], "", server)
+
+    def test_vertex_is_routed_to_the_project_step_and_nothing_else_is(self):
+        arcs = _step(_doc(DIAG), "resolve_triage_backend")["next"]["arcs"]
+        self.assertEqual(arcs[0]["step"], "vertex_triage")
+        self.assertIn("source_hint == 'vertex-ai'", arcs[0]["when"])
+        self.assertEqual([a["step"] for a in arcs], ["vertex_triage", "mcp_triage", "ollama_triage"])
+
+    def test_vertex_step_sends_the_project_and_only_that_extra_argument(self):
+        doc = _doc(DIAG)
+        generic = _step(doc, "mcp_triage")["tool"]["arguments"]
+        vertex = _step(doc, "vertex_triage")["tool"]["arguments"]
+        self.assertEqual(set(vertex) - set(generic), {"vertex_project"})
+        self.assertEqual(set(generic) - set(vertex), set())
+        # same prompt and message shape: the two steps must not drift
+        for key in ("system", "messages", "temperature", "model"):
+            self.assertEqual(vertex[key], generic[key], key)
+        declared = set(_doc(VERTEX)["metadata"]["expose"]["mcp"]["input_schema"]["properties"])
+        self.assertLessEqual(set(vertex), declared)
+        # the stub does not declare it, which is why the stub is not routed here
+        stub_declared = set(_doc(STUB)["metadata"]["expose"]["mcp"]["input_schema"]["properties"])
+        self.assertNotIn("vertex_project", stub_declared)
+        self.assertEqual(vertex["vertex_project"], "{{ resolve_triage_backend.vertex_project }}")
+        self.assertEqual(_step(doc, "vertex_triage")["next"], _step(doc, "mcp_triage")["next"])
+        self.assertEqual(_step(doc, "vertex_triage")["tool"]["kind"], "mcp")
+        # parse_ollama_response must read whichever triage step ran
+        triage_arg = _step(doc, "parse_ollama_response")["tool"]["args"]["triage"]
+        for name in ("ollama_triage", "vertex_triage", "mcp_triage"):
+            self.assertIn(name, triage_arg)
+
+    def test_workload_and_wrapper_forward_the_project(self):
+        diag = _doc(DIAG)
+        self.assertEqual(diag["workload"]["triage_vertex_project"], "")
+        args = _step(diag, "resolve_triage_backend")["tool"]["args"]
+        self.assertEqual(args["triage_vertex_project"], "{{ workload.triage_vertex_project }}")
+        wrapper = _doc(ROOT / "troubleshoot" / "runtime.yaml")
+        self.assertEqual(wrapper["workload"]["triage_vertex_project"], "")
+        payload = _step(wrapper, "dispatch_diagnose")["tool"]["payload"]
+        self.assertEqual(payload["triage_vertex_project"], "{{ workload.triage_vertex_project }}")
+
+
 if __name__ == "__main__":
     unittest.main()

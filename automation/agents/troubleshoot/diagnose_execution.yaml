@@ -77,6 +77,15 @@ workload:
   triage_mcp_endpoint: ""
   triage_mcp_tool: ""
 
+  # GCP project for the Vertex backend (mcp/vertex-ai). Forwarded to the
+  # Vertex playbook as the `vertex_project` tool argument. Empty falls back to
+  # the GOOGLE_CLOUD_PROJECT environment variable of the worker running this
+  # step; if neither is set the Vertex playbook returns its explicit
+  # "missing vertex project" diagnosis. Ignored by every other backend. The
+  # triage `triage_model` default (gemma3:4b) is an Ollama tag and is never
+  # sent to Vertex: Vertex then uses its own `vertex_model` default.
+  triage_vertex_project: ""
+
   # Escalation knobs.
   # confidence_threshold: skip escalation when Ollama returns >= this.
   # 0.0 = always escalate, 1.0 = never escalate.
@@ -246,6 +255,8 @@ workflow:
     tool:
       kind: python
       code: |
+        import os
+
         DEFAULT_SERVER = "mcp/ollama"
         DEFAULT_MODEL = "gemma3:4b"
         # Ollama is called directly on its native /api/chat (step
@@ -263,6 +274,21 @@ workflow:
 
         server = triage_server or DEFAULT_SERVER
         model = triage_model or DEFAULT_MODEL
+
+        # Per-backend default model. DEFAULT_MODEL is an Ollama tag; Vertex
+        # must never receive it (it would build an invalid model URL). An
+        # empty model lets the Vertex playbook apply its own `vertex_model`
+        # default; any other explicit model is honoured.
+        if server in (VERTEX_STUB_SERVER, VERTEX_AI_SERVER) and model == DEFAULT_MODEL:
+          model = ""
+
+        # Deterministic Vertex project: the explicit workload value, else the
+        # worker's GOOGLE_CLOUD_PROJECT. Only used by mcp/vertex-ai.
+        vertex_project = (
+          _s(triage_vertex_project) or _s(os.environ.get("GOOGLE_CLOUD_PROJECT"))
+          if server == VERTEX_AI_SERVER
+          else ""
+        )
 
         endpoint = _s(triage_mcp_endpoint)
         tool = _s(triage_mcp_tool)
@@ -301,6 +327,7 @@ workflow:
           "tool": tool,
           "transport": transport,
           "model": model,
+          "vertex_project": vertex_project,
           "source_hint": (
             "vertex-stub"
             if server == VERTEX_STUB_SERVER
@@ -314,11 +341,14 @@ workflow:
         triage_model: "{{ workload.triage_model }}"
         triage_mcp_endpoint: "{{ workload.triage_mcp_endpoint }}"
         triage_mcp_tool: "{{ workload.triage_mcp_tool }}"
+        triage_vertex_project: "{{ workload.triage_vertex_project }}"
         noetl_url: "{{ workload.noetl_url }}"
     next:
       spec:
         mode: exclusive
       arcs:
+        - when: "{{ resolve_triage_backend.source_hint == 'vertex-ai' }}"
+          step: vertex_triage
         - when: "{{ resolve_triage_backend.transport == 'mcp' }}"
           step: mcp_triage
         - step: ollama_triage
@@ -450,6 +480,51 @@ workflow:
       tool: "{{ resolve_triage_backend.tool }}"
       arguments:
         model: "{{ resolve_triage_backend.model }}"
+        temperature: 0.1
+        # We ask for strict JSON output. Small models sometimes wrap it
+        # in markdown fences or prose — the parser below strips both.
+        system: |
+          You are a NoETL execution-failure triage assistant. Given a
+          compact failure summary, respond with a single JSON object
+          and nothing else:
+
+            {
+              "category": "transient_5xx|auth|rate_limit|bad_request|tool_error|infra|unknown",
+              "confidence": 0.0..1.0,
+              "root_cause": "<one sentence>",
+              "suggested_action": "<one sentence, actionable>",
+              "user_message": "<one sentence, friendly, no jargon>"
+            }
+
+          Confidence reflects how sure you are about the category and
+          root_cause. Be conservative: if you can't tell from the
+          summary, set confidence below 0.5 and category=unknown.
+          Do NOT invent error codes or explanations the summary
+          doesn't support.
+        messages:
+          - role: user
+            content: "{{ extract_failure_signal.summary | tojson }}"
+    next:
+      arcs:
+        - step: parse_ollama_response
+
+  # ---------------------------------------------------------------------
+  # 4c. Vertex AI triage: same call as 4b plus the explicit project. Kept
+  # separate because only mcp/vertex-ai declares `vertex_project` in its
+  # input schema (the server rejects undeclared tool arguments), so the stub
+  # and custom MCP servers must not be sent it. The prompt below must match
+  # 4b; test_vertex_mcp_envelope.py asserts that.
+  # ---------------------------------------------------------------------
+  - step: vertex_triage
+    desc: Classify the failure with Vertex AI (mcp/vertex-ai), passing the project
+    tool:
+      kind: mcp
+      server: "{{ resolve_triage_backend.server }}"
+      endpoint: "{{ resolve_triage_backend.endpoint }}"
+      tool: "{{ resolve_triage_backend.tool }}"
+      arguments:
+        model: "{{ resolve_triage_backend.model }}"
+        vertex_project: "{{ resolve_triage_backend.vertex_project }}"
         temperature: 0.1
         # We ask for strict JSON output. Small models sometimes wrap it
         # in markdown fences or prose — the parser below strips both.
@@ -639,9 +714,10 @@ workflow:
           "raw_text": text[:2000],
         }
       args:
-        # Exactly one of ollama_triage / mcp_triage ran (templates use
-        # chainable undefined, so the other resolves to undefined).
-        triage: "{{ ollama_triage | default(mcp_triage.result) | default(mcp_triage) }}"
+        # Exactly one of ollama_triage / vertex_triage / mcp_triage ran
+        # (templates use chainable undefined, so the others resolve to
+        # undefined).
+        triage: "{{ ollama_triage | default(vertex_triage.result) | default(vertex_triage) | default(mcp_triage.result) | default(mcp_triage) }}"
     next:
       spec:
         mode: exclusive

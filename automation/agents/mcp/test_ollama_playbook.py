@@ -232,6 +232,7 @@ class TroubleshootResolverAgrees(unittest.TestCase):
             "triage_model": "",
             "triage_mcp_endpoint": "",
             "triage_mcp_tool": "",
+            "triage_vertex_project": "",
             "noetl_url": self.NOETL_URL,
         }
         args.update(over)
@@ -264,8 +265,10 @@ class TroubleshootResolverAgrees(unittest.TestCase):
         doc, step = _step(TROUBLESHOOT, "resolve_triage_backend")
         arcs = step["next"]["arcs"]
         self.assertEqual(step["next"]["spec"]["mode"], "exclusive")
-        self.assertEqual(arcs[0]["step"], "mcp_triage")
-        self.assertIn("transport == 'mcp'", arcs[0]["when"])
+        # Real Vertex first (it carries the project), then every other MCP backend.
+        self.assertEqual(arcs[0]["step"], "vertex_triage")
+        self.assertEqual(arcs[1]["step"], "mcp_triage")
+        self.assertIn("transport == 'mcp'", arcs[1]["when"])
         self.assertEqual(arcs[-1], {"step": "ollama_triage"})
         steps = {st["step"]: st for st in doc["workflow"]}
         self.assertEqual(steps["ollama_triage"]["tool"]["kind"], "python")
@@ -274,6 +277,7 @@ class TroubleshootResolverAgrees(unittest.TestCase):
         triage_arg = parse["tool"]["args"]["triage"]
         self.assertIn("ollama_triage", triage_arg)
         self.assertIn("mcp_triage", triage_arg)
+        self.assertIn("vertex_triage", triage_arg)
 
 
 class _FakeResp:
