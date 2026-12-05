@@ -1,0 +1,198 @@
+# NoETL ehgraph-ops worker pool — PROD shape (noetl/ehgraph#25, #26).
+#
+# A dedicated pool that runs the ehgraph lifecycle playbooks (deploy / restore
+# / restart). It is the only pool whose ServiceAccount can talk to the
+# Kubernetes API in namespace `ehgraph`. The image is worker 6.19.2 plus
+# kubectl v1.33.13 and the /opt/ehgraph templates, tag
+# 6.19.2-kubectl-v1.33.13-45663cd.
+#
+# Pin is the OCI *index* (manifest list) digest, not a single-arch manifest.
+# Verified 2026-12-05 anonymously (package is public) with
+#   crane digest ghcr.io/noetl/ehgraph-ops-worker:6.19.2-kubectl-v1.33.13-45663cd
+# and a GET of the ghcr v2 manifest (Docker-Content-Digest header). Both
+# returned sha256:b0eb2a5c75d9aeead764535fc450f1505fadadeb62b9462e850da480b80cee3e
+# (linux/amd64 + linux/arm64). No pull secret is required.
+#
+# This file pins the image on purpose, like worker-auth-pool: it is a special
+# build, not the rolling worker-rust digest that shape-only-check keeps out
+# of the core prod workloads. Do not add this file to that check's list.
+#
+# Env: WORKER_POOL_NAME=ehgraph-ops, feed noetl.commands.ehgraph-ops.>,
+# NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true (a failed kubectl step must fail
+# the run). 1 replica; these playbooks are infrequent.
+#
+# ⚠ This pool receives no work until the server's NOETL_POOL_ROUTES includes
+# a route for the ehgraph playbooks (e.g. automation/agents/ehgraph/=ehgraph-ops).
+# That server change is *not* in this manifest. Do not apply this Deployment
+# as a silent follow-on to a server apply.
+#
+# No ledger row yet: ci/manifests/noetl/ledger/ is append-only for digests
+# observed *running in prod*. This PR does not deploy.
+#
+# Rollback: unset the ehgraph-ops entry on the server's NOETL_POOL_ROUTES
+# first, let in-flight runs drain, then delete this Deployment (and, if
+# retiring the pool, the RoleBinding / Role / ServiceAccount).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noetl-worker-ehgraph-ops
+  namespace: noetl
+  annotations:
+    kubernetes.io/change-cause: 'ehgraph-ops pool: serves noetl.commands.ehgraph-ops.> from ghcr.io/noetl/ehgraph-ops-worker@sha256:b0eb2a5c75d9aeead764535fc450f1505fadadeb62b9462e850da480b80cee3e (ehgraph#25/#26)'
+  labels:
+    app: noetl-worker-ehgraph-ops
+    component: worker
+    runtime: rust
+    worker-pool: ehgraph-ops
+spec:
+  progressDeadlineSeconds: 600
+  replicas: 1
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: noetl-worker-ehgraph-ops
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: noetl-worker-ehgraph-ops
+        component: worker
+        runtime: rust
+        worker-pool: ehgraph-ops
+    spec:
+      containers:
+      - env:
+        - name: WORKER_POOL_NAME
+          value: ehgraph-ops
+        - name: WORKER_ID
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: NOETL_SERVER_URL
+          value: http://noetl-server-rust.noetl.svc.cluster.local:8082
+        - name: WORKER_HEARTBEAT_INTERVAL
+          value: '15'
+        - name: WORKER_MAX_CONCURRENT
+          value: '2'
+        - name: WORKER_METRICS_BIND
+          value: 0.0.0.0:9090
+        - name: RUST_LOG
+          value: info,noetl_worker=info,noetl_executor=info
+        - name: NOETL_IPC_CACHE_BUDGET_BYTES
+          value: '268435456'
+        - name: NOETL_RESULT_URI_RESOLVE
+          value: 'true'
+        - name: NOETL_RESULT_PRODUCER_STAGE
+          value: 'true'
+        - name: NOETL_COMMAND_BUS
+          value: ehdb
+        - name: NOETL_COMMAND_BUS_HOST
+          value: 'false'
+        - name: NOETL_COMMAND_SHARD_COUNT
+          value: '1'
+        - name: NOETL_COMMAND_BUS_CLAIM_ADDR
+          value: noetl-cmdbus-writer-0.noetl.svc.cluster.local:9101
+        - name: NOETL_FEED_FILTER_SUBJECT
+          value: noetl.commands.ehgraph-ops.>
+        - name: NOETL_EHDB_ENABLED
+          value: 'true'
+        - name: NOETL_EHDB_MODE
+          value: local_reference
+        - name: NOETL_EHDB_CLIENT_ROLE
+          value: worker
+        - name: NOETL_EHDB_LOCAL_REFERENCE_LOG
+          value: /tmp/ehdb/ref.jsonl
+        - name: NOETL_EHDB_EVENTLOG
+          value: primary
+        - name: NOETL_EHDB_PROJECTION
+          value: shadow
+        - name: NOETL_EHDB_KV
+          value: shadow
+        - name: NOETL_EHDB_OBJECT
+          value: shadow
+        - name: NOETL_EHDB_TIER_QUERY_SOURCE
+          value: service
+        - name: NOETL_EHDB_TIER_SERVICE_ADDR
+          value: noetl-cmdbus-writer-0.noetl.svc.cluster.local:9110
+        - name: NOETL_EHDB_EVENTLOG_MIRROR_SOURCE
+          value: server
+        - name: NOETL_EHDB_PROJECTION_MIRROR_SOURCE
+          value: server
+        - name: NOETL_EXECUTION_FAIL_ON_STEP_ERROR
+          value: 'true'
+        - name: NOETL_WORKER_AGENT_TOOL
+          value: 'true'
+        - name: NOETL_WORKER_LOCAL_DRIVE
+          value: 'true'
+        - name: NOETL_EXECUTION_WAIT
+          value: 'true'
+        - name: NOETL_PLAYBOOK_AWAIT_PARK
+          value: 'true'
+        - name: NOETL_WARM_ORCHESTRATE_PLUGIN
+          value: 'true'
+        - name: NOETL_WASM_RESOLVE_TTL_MS
+          value: '30000'
+        image: ghcr.io/noetl/ehgraph-ops-worker:6.19.2-kubectl-v1.33.13-45663cd@sha256:b0eb2a5c75d9aeead764535fc450f1505fadadeb62b9462e850da480b80cee3e
+        imagePullPolicy: IfNotPresent
+        livenessProbe:
+          failureThreshold: 6
+          initialDelaySeconds: 20
+          periodSeconds: 15
+          successThreshold: 1
+          tcpSocket:
+            port: 9090
+          timeoutSeconds: 1
+        name: noetl-worker
+        ports:
+        - containerPort: 9090
+          name: metrics
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 6
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          successThreshold: 1
+          tcpSocket:
+            port: 9090
+          timeoutSeconds: 1
+        resources:
+          limits:
+            cpu: '2'
+            ephemeral-storage: 1Gi
+            memory: 768Mi
+          requests:
+            cpu: 250m
+            ephemeral-storage: 1Gi
+            memory: 256Mi
+        securityContext:
+          capabilities:
+            drop:
+            - NET_RAW
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /dev/shm
+          name: dshm
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      serviceAccountName: noetl-worker-ehgraph-ops
+      terminationGracePeriodSeconds: 180
+      tolerations:
+      - effect: NoSchedule
+        key: kubernetes.io/arch
+        operator: Equal
+        value: amd64
+      volumes:
+      - emptyDir:
+          medium: Memory
+          sizeLimit: 320Mi
+        name: dshm
