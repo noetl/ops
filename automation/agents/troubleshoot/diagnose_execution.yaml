@@ -76,6 +76,10 @@ workload:
   triage_mcp_server: "mcp/ollama"
   triage_mcp_endpoint: ""
   triage_mcp_tool: ""
+  # Only read when triage_mcp_server is mcp/vertex-ai. Empty falls back to the
+  # worker's GOOGLE_CLOUD_PROJECT / the playbook's default region.
+  triage_vertex_project: ""
+  triage_vertex_region: ""
 
   # Escalation knobs.
   # confidence_threshold: skip escalation when Ollama returns >= this.
@@ -274,6 +278,8 @@ workflow:
           "endpoint": endpoint,
           "tool": tool,
           "model": model,
+          "vertex_project": _s(triage_vertex_project),
+          "vertex_region": _s(triage_vertex_region),
           "source_hint": (
             "vertex-stub"
             if server == VERTEX_STUB_SERVER
@@ -287,6 +293,8 @@ workflow:
         triage_model: "{{ workload.triage_model }}"
         triage_mcp_endpoint: "{{ workload.triage_mcp_endpoint }}"
         triage_mcp_tool: "{{ workload.triage_mcp_tool }}"
+        triage_vertex_project: "{{ workload.triage_vertex_project }}"
+        triage_vertex_region: "{{ workload.triage_vertex_region }}"
         noetl_url: "{{ workload.noetl_url }}"
     next:
       arcs:
@@ -305,6 +313,9 @@ workflow:
       arguments:
         model: "{{ resolve_triage_backend.model }}"
         temperature: 0.1
+        # Read by mcp/vertex-ai only; the other backends ignore them.
+        vertex_project: "{{ resolve_triage_backend.vertex_project }}"
+        vertex_region: "{{ resolve_triage_backend.vertex_region }}"
         # We ask for strict JSON output. Small models sometimes wrap it
         # in markdown fences or prose — the parser below strips both.
         system: |
@@ -408,23 +419,53 @@ workflow:
             # the parent failure behind a stub lookup error.
             pass
 
-        # Strip markdown fences ```json ... ``` if present.
-        text = text.strip()
-        m = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
-        if m:
-          text = m.group(1).strip()
+        def _parse_json_text(t):
+          t = (t or "").strip()
+          # Valid JSON as-is (an MCP envelope that carries fenced text inside a
+          # string) must not be fence-stripped.
+          try:
+            return t, json.loads(t)
+          except Exception:
+            pass
+          # Strip markdown fences ```json ... ``` if present.
+          m = re.search(r"```(?:json)?\s*(.+?)\s*```", t, re.DOTALL)
+          if m:
+            t = m.group(1).strip()
+          # Find the first { ... } block: small models sometimes prepend
+          # "Sure, here's the JSON:" before the actual object.
+          lo = t.find("{")
+          hi = t.rfind("}")
+          if lo >= 0 and hi > lo:
+            t = t[lo:hi + 1]
+          return t, json.loads(t)
 
-        # Find the first { ... } block — small models sometimes prepend
-        # "Sure, here's the JSON:" before the actual object.
-        brace_start = text.find("{")
-        brace_end = text.rfind("}")
-        if brace_start >= 0 and brace_end > brace_start:
-          text = text[brace_start:brace_end + 1]
-
+        # POST /api/mcp serialises the whole result_step payload into
+        # content[0].text, so a playbook backend's reply arrives wrapped: the
+        # payload is {content:[{text}], text, data:{diagnosis}, _meta, ...} and
+        # the diagnosis is one level down. Unwrap until the diagnosis object
+        # (the one with `confidence`) is reached; a bare diagnosis (ollama)
+        # needs no unwrapping.
         parsed = None
         parse_error = None
         try:
-          parsed = json.loads(text)
+          for _depth in range(3):
+            text, parsed = _parse_json_text(text)
+            if not isinstance(parsed, dict) or "confidence" in parsed:
+              break
+            if isinstance(parsed.get("_meta"), dict):
+              meta = {**parsed["_meta"], **meta}
+            data = parsed.get("data")
+            if isinstance(data, dict) and isinstance(data.get("diagnosis"), dict):
+              parsed = data["diagnosis"]
+              break
+            inner = parsed.get("text")
+            if not (isinstance(inner, str) and inner.strip()):
+              content = parsed.get("content")
+              first = content[0] if isinstance(content, list) and content else None
+              inner = first.get("text") if isinstance(first, dict) else None
+            if not (isinstance(inner, str) and inner.strip()):
+              break
+            text = inner
         except Exception as exc:
           parse_error = f"{type(exc).__name__}: {exc}"
 
