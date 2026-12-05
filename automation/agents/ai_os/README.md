@@ -23,7 +23,7 @@ automation/agents/ai_os/
 ## Workflow
 
 ```
-$ noetl run automation/agents/ai_os/lifecycle/deploy --runtime distributed --json
+$ noetl run automation/agents/ai_os/lifecycle/deploy --runtime local --json
 
   apply_ollama_manifests    → kubectl apply (Deployment + Service + PVC)
         │
@@ -57,17 +57,19 @@ noetl catalog register repos/ops/automation/agents/ai_os/runtime.yaml
 
 ## Bring up the AI subsystem
 
+The lifecycle playbooks are `profile: local`: they shell out to `kubectl`
+and `helm` with the operator's kube context, so run them with
+`--runtime local` from a terminal, not on the server (`--runtime
+distributed`). Progress streams to the terminal as each step runs.
+
 ```bash
 # Deploy
 noetl run automation/agents/ai_os/lifecycle/deploy \
-  --runtime distributed --json
-
-# Watch progress
-noetl status <execution_id> --json | jq '.completed_steps,.current_step'
+  --runtime local --json
 
 # Verify
 noetl run automation/agents/ai_os/lifecycle/status \
-  --runtime distributed --json
+  --runtime local --json
 ```
 
 After deploy completes, the spike e2e smoke should run GREEN with a
@@ -78,7 +80,7 @@ real diagnosis attached (see
 
 ```bash
 noetl run automation/agents/ai_os/lifecycle/undeploy \
-  --runtime distributed \
+  --runtime local \
   --payload '{"ollama":{"preserve_data":true}}' \
   --json
 ```

@@ -1,0 +1,18 @@
+# Playbooks that run on the NoETL server (distributed runtime).
+#
+# noetl/ops#11.  The server orchestrator needs a workflow step named `start`,
+# and the worker shell tool only accepts `command:` (a string), not `cmds:`.
+# ci/checks/validate.py (check "server-playbooks") fails if a playbook listed
+# here is missing a `start` step or has a `cmds:` key anywhere.
+#
+# Lifecycle playbooks (`profile: local`, run with `--runtime local`) are not
+# listed here.  Add a playbook to this list when it becomes server-run.
+# One repo-relative path per line; `#` starts a comment.
+
+automation/agents/kubernetes/runtime.yaml
+automation/agents/gcp/runtime.yaml
+automation/agents/troubleshoot/runtime.yaml
+automation/agents/troubleshoot/diagnose_execution.yaml
+automation/agents/ai_os/runtime.yaml
+automation/agents/mcp/ollama.yaml
+automation/agents/mcp/vertex-ai-stub.yaml

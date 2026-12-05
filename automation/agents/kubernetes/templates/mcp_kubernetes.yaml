@@ -12,10 +12,13 @@ metadata:
     kubernetes-mcp-server. To use:
 
     1. POST this YAML to /api/catalog/register with resource_type=mcp.
-    2. POST /api/mcp/mcp/kubernetes/lifecycle/deploy to provision the
-       Helm release.
-    3. POST /api/mcp/mcp/kubernetes/discover to refresh the tool list
-       once the server is healthy.
+    2. Run the deploy lifecycle playbook from a terminal to provision
+       the Helm release (the server has no lifecycle/deploy route; the
+       lifecycle playbooks are `profile: local` and use the operator's
+       kube context):
+         noetl run automation/agents/kubernetes/lifecycle/deploy --runtime local
+    3. Run automation/agents/kubernetes/lifecycle/discover the same way
+       to refresh the tool list once the server is healthy.
     4. The GUI's terminal-prompt and the friendly Run dialog can now
        invoke any of the runtime agent's commands (status, pods,
        namespaces, etc.) and lifecycle verbs.

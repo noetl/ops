@@ -50,6 +50,15 @@ workload:
     helm_release: "noetl"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to dispatch_lifecycle
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: dispatch_lifecycle
+
   - step: dispatch_lifecycle
     desc: Hand off to the appropriate lifecycle playbook
     tool:
