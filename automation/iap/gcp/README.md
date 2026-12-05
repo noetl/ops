@@ -395,7 +395,7 @@ noetl iap apply iap/gcp/gke_autopilot.yaml \
 | PostgreSQL (Helm) | bitnami/postgresql | Implemented |
 | NATS JetStream (Helm) | nats/nats | Implemented |
 | ClickHouse | Kubernetes manifests | Implemented |
-| NoETL (Helm) | automation/helm/noetl | Implemented |
+| NoETL | ci/manifests/noetl/ (Rust manifests; the Python Helm chart automation/helm/noetl was deleted in product-fix plan #3) | Retired here: `deploy_gke_stack` refuses `action=deploy` up front while `deploy_noetl=true` (default); `--set deploy_noetl=false` provisions dependencies only |
 | Gateway (Helm) | automation/helm/gateway | Implemented |
 
 ### Components Deployed

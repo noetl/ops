@@ -118,35 +118,21 @@ workflow:
       kind: shell
       cmds:
         - |
-          echo ""
-          echo "Deploying Worker Pool via Helm..."
-
-          if [ -f .worker_pool_last_build_tag.txt ]; then
-            IMAGE_TAG=$(cat .worker_pool_last_build_tag.txt)
-          else
-            IMAGE_TAG="latest"
-          fi
-
-          echo "Using image tag: $IMAGE_TAG"
-
-          helm upgrade --install noetl automation/helm/noetl \
-            --namespace {{ workload.namespace }} \
-            --create-namespace \
-            --set workerPool.enabled=true \
-            --set workerPool.image.repository={{ workload.registry }}/{{ workload.image_name }} \
-            --set workerPool.image.tag=${IMAGE_TAG} \
-            --wait \
-            --timeout 5m
-
-          echo ""
-          echo "Waiting for Worker Pool pods..."
-          kubectl wait --for=condition=ready pod \
-            -l app=noetl-worker-pool \
-            -n {{ workload.namespace }} \
-            --timeout=120s || echo "Warning: Some pods may not be ready"
-
-          echo ""
-          echo "Deployment complete"
+          # RETIRED PATH -- refuses to run.  product-fix plan #3.
+          #
+          # This step helm-installed automation/helm/noetl, the legacy Python chart.
+          # Its server and worker Deployments rendered `command: ["python"]` with
+          # `-m noetl.server` / `-m noetl.worker`, modules that no longer exist, so
+          # every install produced crash-looping pods.  The chart has been deleted.
+          # NoETL is Rust-only: deploy from ci/manifests/noetl/ (GKE / prod) or
+          # automation/development/noetl.yaml (local kind).
+          echo "ERROR: deploy_helm installed the retired PYTHON helm chart automation/helm/noetl,"
+          echo "  which has been deleted (product-fix plan #3). Its server/worker ran"
+          echo "  python -m noetl.server / noetl.worker, which no longer exist."
+          echo "  Deploy the Rust stack instead:"
+          echo "    GKE / prod: kubectl apply the manifests under ci/manifests/noetl/"
+          echo "    local kind: noetl run automation/development/noetl.yaml"
+          exit 1
     next:
       spec:
         mode: exclusive

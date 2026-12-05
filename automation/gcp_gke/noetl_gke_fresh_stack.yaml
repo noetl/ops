@@ -51,7 +51,8 @@ workload:
   # ⚠ noetl_image_repository is now EMPTY and the steps that use it refuse to
   # run.  It used to default to ghcr.io/noetl/noetl -- the legacy PYTHON image
   # (docker/noetl/dev/Dockerfile, CMD python -m noetl.server).  The helm chart
-  # under automation/helm/noetl renders that image as `command: ["python"]`,
+  # that was under automation/helm/noetl (deleted, product-fix plan #3) rendered that
+  # image as `command: ["python"]`,
   # so a fresh-stack apply installed the retired Python platform into the
   # `noetl` namespace, whose live workloads are all Rust and have different
   # names -- they would not have been replaced, they would have been JOINED.
@@ -148,8 +149,9 @@ workload:
 
   # NoETL settings
   noetl_worker_replicas: 1
-  # GKE workers scale via the Helm-NATS-fed KEDA ScaledObject rendered by
-  # automation/helm/noetl/templates/worker-keda-scaledobject.yaml. Both flags
+  # GKE workers scaled via the Helm-NATS-fed KEDA ScaledObject rendered by the
+  # retired Python chart (automation/helm/noetl, deleted in product-fix plan #3); these
+  # knobs only fed the now-refusing deploy_noetl step. Both flags
   # must agree: autoscaling.enabled gates the whole autoscaling block, and
   # keda.enabled selects the NATS trigger path over the chart CPU HPA.
   noetl_worker_autoscaling_enabled: true
@@ -1486,7 +1488,8 @@ workflow:
           set -e
           # ⚠ RETIRED PATH -- refuses to run.  noetl/ai-meta#201.
           #
-          # This step helm-installs automation/helm/noetl, whose server and
+          # This step helm-installed automation/helm/noetl (since deleted,
+          # product-fix plan #3), whose server and
           # worker Deployments render `command: ["python"]` with
           # `args: ["-m", "noetl.server", ...]`.  That is the legacy Python
           # platform.  Production in namespace `noetl` is entirely Rust, under
@@ -1498,96 +1501,11 @@ workflow:
           # The image it wanted is no longer built or published.  Deploy the
           # Rust stack from ci/manifests/noetl/*-prod.yaml instead.
           echo "ERROR: deploy_noetl installs the retired PYTHON helm chart and is disabled."
-          echo "  Chart automation/helm/noetl renders: command: [python] -m noetl.server"
+          echo "  Chart automation/helm/noetl rendered: command: [python] -m noetl.server"
+          echo "  (the chart has since been deleted; product-fix plan #3)"
           echo "  Production is Rust-only; deploy ci/manifests/noetl/*-prod.yaml."
           echo "  See noetl/ai-meta#201."
           exit 1
-          REGISTRY="{{ workload.region }}-docker.pkg.dev/{{ workload.project_id }}/{{ workload.repository_id }}"
-          NOETL_IMAGE="{{ workload.noetl_image_repository }}"
-          [ -z "$NOETL_IMAGE" ] && NOETL_IMAGE="$REGISTRY/noetl"
-          DB_HOST="{{ workload.postgres_host }}"
-          DB_PORT="{{ workload.postgres_port }}"
-          if [ "{{ workload.use_cloud_sql }}" != "true" ] && [ "{{ workload.deploy_postgres }}" = "true" ]; then
-            DB_HOST="noetl-postgres-postgresql.postgres.svc.cluster.local"
-            DB_PORT="5432"
-          fi
-
-          INGRESS_ARGS=""
-          if [ "{{ workload.deploy_ingress }}" = "true" ]; then
-            INGRESS_ARGS="--set ingress.enabled=true --set ingress.className=gce --set ingress.host={{ workload.noetl_public_host }} --set ingress.managedCertificate.enabled=true --set ingress.managedCertificate.name=noetl-managed-cert"
-          fi
-
-          helm upgrade --install noetl ./automation/helm/noetl \
-            --namespace noetl \
-            --create-namespace \
-            --set namespace=noetl \
-            --set image.repository="$NOETL_IMAGE" \
-            --set image.tag={{ workload.noetl_image_tag }} \
-            --set worker.replicas={{ workload.noetl_worker_replicas }} \
-            --set worker.autoscaling.enabled={{ workload.noetl_worker_autoscaling_enabled }} \
-            --set worker.autoscaling.keda.enabled={{ workload.noetl_worker_autoscaling_keda_enabled }} \
-            --set worker.autoscaling.minReplicas={{ workload.noetl_worker_autoscaling_min_replicas }} \
-            --set worker.autoscaling.maxReplicas={{ workload.noetl_worker_autoscaling_max_replicas }} \
-            --set worker.autoscaling.targetCPUUtilizationPercentage={{ workload.noetl_worker_autoscaling_target_cpu }} \
-            --set-string worker.autoscaling.targetMemoryUtilizationPercentage="{{ workload.noetl_worker_autoscaling_target_memory }}" \
-            --set server.strategy.type=RollingUpdate \
-            --set server.strategy.rollingUpdate.maxSurge={{ workload.noetl_server_rollout_max_surge }} \
-            --set server.strategy.rollingUpdate.maxUnavailable={{ workload.noetl_server_rollout_max_unavailable }} \
-            --set worker.strategy.type=RollingUpdate \
-            --set worker.strategy.rollingUpdate.maxSurge={{ workload.noetl_worker_rollout_max_surge }} \
-            --set worker.strategy.rollingUpdate.maxUnavailable={{ workload.noetl_worker_rollout_max_unavailable }} \
-            --set workerPool.enabled={{ workload.noetl_enable_worker_pool }} \
-            --set persistence.data.enabled={{ workload.noetl_data_persistence }} \
-            --set persistence.logs.enabled={{ workload.noetl_logs_persistence }} \
-            --set config.server.POSTGRES_HOST="$DB_HOST" \
-            --set config.server.POSTGRES_PORT="$DB_PORT" \
-            --set config.server.NOETL_USER=noetl \
-            --set config.server.NOETL_POSTGRES_DB=noetl \
-            --set config.server.NATS_URL=nats://{{ workload.nats_user }}:{{ workload.nats_password }}@nats.nats.svc.cluster.local:4222 \
-            --set config.worker.NATS_URL=nats://{{ workload.nats_user }}:{{ workload.nats_password }}@nats.nats.svc.cluster.local:4222 \
-            --set config.server.NOETL_POSTGRES_POOL_MIN_SIZE={{ workload.noetl_server_postgres_pool_min_size }} \
-            --set config.server.NOETL_POSTGRES_POOL_MAX_SIZE={{ workload.noetl_server_postgres_pool_max_size }} \
-            --set config.server.NOETL_POSTGRES_POOL_MAX_WAITING={{ workload.noetl_server_postgres_pool_max_waiting }} \
-            --set config.server.NOETL_POSTGRES_POOL_TIMEOUT_SECONDS={{ workload.noetl_server_postgres_pool_timeout_seconds }} \
-            --set config.worker.NOETL_POSTGRES_POOL_MIN_SIZE={{ workload.noetl_worker_postgres_pool_min_size }} \
-            --set config.worker.NOETL_POSTGRES_POOL_MAX_SIZE={{ workload.noetl_worker_postgres_pool_max_size }} \
-            --set config.worker.NOETL_POSTGRES_POOL_MAX_WAITING={{ workload.noetl_worker_postgres_pool_max_waiting }} \
-            --set config.worker.NOETL_POSTGRES_POOL_TIMEOUT_SECONDS={{ workload.noetl_worker_postgres_pool_timeout_seconds }} \
-            --set config.worker.NOETL_WORKER_MAX_INFLIGHT_COMMANDS={{ workload.noetl_worker_max_inflight_commands }} \
-            --set config.worker.NOETL_WORKER_MAX_INFLIGHT_DB_COMMANDS={{ workload.noetl_worker_max_inflight_db_commands }} \
-            --set config.worker.NOETL_INLINE_TRIVIAL_CHILDREN={{ workload.noetl_inline_trivial_children }} \
-            --set config.server.NOETL_TEMPSTORE_MAX_REF_CACHE_ENTRIES={{ workload.noetl_tempstore_max_ref_cache_entries }} \
-            --set config.server.NOETL_TEMPSTORE_MAX_MEMORY_CACHE_ENTRIES={{ workload.noetl_tempstore_max_memory_cache_entries }} \
-            --set config.worker.NOETL_TEMPSTORE_MAX_REF_CACHE_ENTRIES={{ workload.noetl_tempstore_max_ref_cache_entries }} \
-            --set config.worker.NOETL_TEMPSTORE_MAX_MEMORY_CACHE_ENTRIES={{ workload.noetl_tempstore_max_memory_cache_entries }} \
-            --set secrets.postgresPassword={{ workload.postgres_password }} \
-            --set secrets.noetlPassword={{ workload.noetl_password }} \
-            $INGRESS_ARGS
-
-          # Older GKE test deployments carried direct env overrides on the
-          # Deployment containers. They take precedence over envFrom
-          # ConfigMaps, so remove them after Helm reconciliation to ensure
-          # the tuned DB/concurrency budget above is what pods actually run.
-          kubectl -n noetl set env deployment/noetl-server \
-            NOETL_POSTGRES_POOL_MIN_SIZE- \
-            NOETL_POSTGRES_POOL_MAX_SIZE- \
-            NOETL_POSTGRES_POOL_MAX_WAITING- \
-            NOETL_POSTGRES_POOL_TIMEOUT_SECONDS- || true
-          kubectl -n noetl set env deployment/noetl-worker \
-            NOETL_POSTGRES_POOL_MIN_SIZE- \
-            NOETL_POSTGRES_POOL_MAX_SIZE- \
-            NOETL_POSTGRES_POOL_MAX_WAITING- \
-            NOETL_POSTGRES_POOL_TIMEOUT_SECONDS- \
-            NOETL_WORKER_MAX_INFLIGHT_COMMANDS- \
-            NOETL_WORKER_MAX_INFLIGHT_DB_COMMANDS- \
-            NOETL_INLINE_TRIVIAL_CHILDREN- || true
-
-          echo "Forcing NoETL rollout restart to refresh image and ConfigMap-derived runtime settings."
-          kubectl rollout restart deployment/noetl-server -n noetl
-          kubectl rollout restart deployment/noetl-worker -n noetl
-
-          kubectl rollout status deployment/noetl-server -n noetl --timeout=300s
-          kubectl rollout status deployment/noetl-worker -n noetl --timeout=300s
     next:
       - step: ensure_noetl_nats_consumer
 
@@ -1977,7 +1895,6 @@ workflow:
             --set image.repository="$GATEWAY_IMAGE" \
             --set image.tag={{ workload.gateway_image_tag }} \
             --set env.noetlBaseUrl=http://noetl.noetl.svc.cluster.local:8082 \
-            --set env.natsUrl=nats://{{ workload.nats_user }}:{{ workload.nats_password }}@nats.nats.svc.cluster.local:4222 \
             --set env.publicUrl={{ workload.gateway_public_url }} \
             --set-string env.corsAllowedOrigins=$GATEWAY_CORS_ALLOWED_ORIGINS_ESCAPED \
             --set env.authBypass={{ workload.gateway_auth_bypass }} \

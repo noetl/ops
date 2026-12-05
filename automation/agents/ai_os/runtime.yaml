@@ -9,7 +9,8 @@ metadata:
     without callers needing the full lifecycle path.
 
     Each verb dispatches the corresponding lifecycle playbook via
-    `tool: agent framework=noetl` (Gap 1) and surfaces the result.
+    `tool: kind: playbook` with `return_result: true` and surfaces the
+    result (`framework: noetl` is retired).
 
   agent: true
   exposes_as_mcp: true
@@ -45,24 +46,41 @@ workload:
   namespace: noetl
   expected_kube_context: "kind-noetl"
   ollama:
-    model: "gemma2:2b"
-  bridge:
-    helm_release: "noetl"
+    # Must match the model the direct Ollama callers default to
+    # (mcp/ollama, troubleshoot, travel, model_backend.DEFAULT_MODEL) and
+    # lifecycle/deploy's default; mcp/test_default_model.py checks this.
+    model: "gemma3:4b"
 
 workflow:
+  - step: start
+    desc: Entry point, routes to dispatch_lifecycle. A `start` step keeps the playbook server-submittable, but it runs locally today and is not in ci/checks/server_playbooks.txt
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: dispatch_lifecycle
+
   - step: dispatch_lifecycle
     desc: Hand off to the appropriate lifecycle playbook
+    # `framework: noetl` is retired: call the lifecycle
+    # playbook directly. result_step is the last work step of each verb's
+    # playbook (deploy -> verify_reachability, undeploy -> delete_ollama,
+    # status -> render_catalog_status).
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: "automation/agents/ai_os/lifecycle/{{ workload.verb }}"
+      kind: playbook
+      path: "automation/agents/ai_os/lifecycle/{{ workload.verb }}"
       payload:
         namespace: "{{ workload.namespace }}"
         expected_kube_context: "{{ workload.expected_kube_context }}"
         ollama:
           model: "{{ workload.ollama.model }}"
-        bridge:
-          helm_release: "{{ workload.bridge.helm_release }}"
+      return_result: true
+      result_step: "{% if workload.verb == 'deploy' %}verify_reachability{% elif workload.verb == 'undeploy' %}delete_ollama{% else %}render_catalog_status{% endif %}"
+      # deploy waits up to 300 s for Ollama and pulls the model (minutes on a
+      # cold PVC): the playbook tool's
+      # 180 s return_result default would fail a healthy deploy.
+      timeout: 1800
     next:
       arcs:
         - step: end

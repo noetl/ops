@@ -8,9 +8,11 @@ metadata:
 
     - Ollama Deployment / Service / PVC presence + Ready status
     - List of locally pulled Ollama models
-    - ollama-bridge sidecar Deployment / Service / Ready status
-    - Bridge → Ollama JSON-RPC reachability (tools/list smoke)
-    - Catalog presence of mcp/ollama, troubleshoot agents, spike fixtures
+    - Catalog presence of the mcp/ollama playbook, troubleshoot agents,
+      spike fixtures
+
+    Ollama is checked via deploy/ollama only; the old ollama-bridge
+    sidecar is retired (product-fix plan #3).
 
     Read-only: this playbook never mutates cluster or catalog state.
 
@@ -50,6 +52,9 @@ workflow:
           kubectl -n "$NAMESPACE" get deployment ollama 2>/dev/null \
             && echo "  Deployment: present" \
             || echo "  Deployment: MISSING"
+          kubectl -n "$NAMESPACE" rollout status deployment/ollama --timeout=5s 2>/dev/null \
+            && echo "  Ready: yes" \
+            || echo "  Ready: NO"
 
           kubectl -n "$NAMESPACE" get service ollama 2>/dev/null \
             && echo "  Service: present" \
@@ -72,52 +77,6 @@ workflow:
           fi
     next:
       arcs:
-        - step: bridge_status
-
-  - step: bridge_status
-    desc: Check ollama-bridge sidecar + bridge → Ollama reachability
-    tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          NAMESPACE='{{ workload.namespace }}'
-
-          echo "=== Bridge sidecar ==="
-          kubectl -n "$NAMESPACE" get deployment ollama-bridge 2>/dev/null \
-            && echo "  Deployment: present" \
-            || echo "  Deployment: MISSING (helm: ollamaBridge.enabled=false?)"
-
-          kubectl -n "$NAMESPACE" get service ollama-bridge 2>/dev/null \
-            && echo "  Service: present" \
-            || echo "  Service: MISSING"
-
-          echo
-          echo "=== Bridge → Ollama reachability ==="
-          BRIDGE_POD=$(kubectl -n "$NAMESPACE" get pod -l app=ollama-bridge \
-            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
-          if [ -z "$BRIDGE_POD" ]; then
-            echo "  (bridge pod not running — can't smoke /jsonrpc)"
-          else
-            # The noetl image ships python3+stdlib; wget/curl aren't
-            # guaranteed. Use python's urllib for the connectivity smoke.
-            if kubectl -n "$NAMESPACE" exec "$BRIDGE_POD" -- python3 -c "
-          import json, urllib.request
-          req = urllib.request.Request(
-            'http://localhost:8765/jsonrpc',
-            data=json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/list'}).encode(),
-            headers={'Content-Type':'application/json'},
-            method='POST',
-          )
-          urllib.request.urlopen(req, timeout=5).read()
-          " >/dev/null 2>&1; then
-              echo "  /jsonrpc tools/list: OK"
-            else
-              echo "  /jsonrpc tools/list: FAILED (bridge pod up but JSON-RPC unreachable)"
-            fi
-          fi
-    next:
-      arcs:
         - step: catalog_status
 
   - step: catalog_status
@@ -126,6 +85,8 @@ workflow:
       kind: http
       method: GET
       url: "{{ workload.noetl_url }}/api/catalog/entries?resource_type=playbook"
+      # Retry audit (product-fix plan #8): read-only GET, so the now-real
+      # tool-level retry is safe. max_attempts = total tries (2 = 1 + 1 retry).
       retry:
         max_attempts: 2
         retry_on_status: [502, 503, 504]
@@ -159,6 +120,7 @@ workflow:
         # lifecycle/deploy, so they are reported separately and do not
         # flip all_present.
         required = [
+          ("automation/agents/mcp/ollama", "Ollama chat_completion playbook (/api/chat)"),
           ("automation/agents/troubleshoot/diagnose_execution", "troubleshoot agent"),
           ("automation/agents/troubleshoot/runtime", "troubleshoot runtime wrapper"),
           ("automation/agents/ai_os/lifecycle/deploy", "AI-OS deploy lifecycle"),
@@ -183,11 +145,6 @@ workflow:
           status = "present" if path in registered_paths else "absent"
           lines.append(f"  {status:8s} {path:65s} ({label})")
 
-        # mcp/ollama is kind=mcp, not playbook — list endpoint above
-        # filtered to playbooks, so we just note that operators check
-        # it separately.
-        lines.append("")
-        lines.append("(mcp/ollama is kind=Mcp — verify separately with `noetl catalog list Mcp`)")
         lines.append("")
 
         summary = "\n".join(lines)

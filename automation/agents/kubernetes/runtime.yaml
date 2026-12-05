@@ -35,6 +35,15 @@ workload:
   arguments: {}
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to call_mcp
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: call_mcp
+
   - step: call_mcp
     desc: Call the Kubernetes MCP server from the NoETL worker
     tool:

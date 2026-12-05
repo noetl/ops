@@ -13,6 +13,7 @@ STATUS = (
 
 
 REQUIRED = [
+    "automation/agents/mcp/ollama",
     "automation/agents/troubleshoot/diagnose_execution",
     "automation/agents/troubleshoot/runtime",
     "automation/agents/ai_os/lifecycle/deploy",
@@ -55,6 +56,7 @@ class CatalogPresenceContract(unittest.TestCase):
         # the AI-OS playbooks (no spike fixtures).
         preamble = """
 catalog_body = {"entries": [
+    {"path": "automation/agents/mcp/ollama"},
     {"path": "automation/agents/troubleshoot/diagnose_execution"},
     {"path": "automation/agents/troubleshoot/runtime"},
     {"path": "automation/agents/ai_os/lifecycle/deploy"},
