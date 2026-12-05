@@ -24,6 +24,12 @@
 # Per-policy JSON keys: severity (CRITICAL|ERROR|WARNING), priority (p1..p4),
 # notificationPrompts (default ["OPENED","CLOSED"]; ["OPENED"] = no resolve mail).
 #
+# On UPDATE, userLabels and alertStrategy are merged client-side with the live
+# policy (from the list GET): repo-managed keys overlay the live maps, and any
+# other live keys (extra labels, autoClose, notificationChannelStrategy, …)
+# are kept so a whole-object PATCH cannot drop them. autoClose is written only
+# if the repo JSON sets it (it currently does not).
+#
 # Requires: gcloud logged in as an account with monitoring.alertPolicies.*
 # on the project. ⚠ shastaratech@gmail.com is the account for
 # shastaratech-noetl-prod -- kadyapam@gmail.com owns the OLD project and will
@@ -37,7 +43,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run|--diff) DRY=1 ;;
     --only) ONLY="${2:?--only needs a regex}"; shift ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -97,17 +103,48 @@ def desired(pol):
         body['userLabels'] = {"priority": pol['priority']}
     # Always send alertStrategy. The updateMask includes alertStrategy, and a
     # PATCH that names a field in the mask but omits it from the body CLEARS it.
-    # Cloud Monitoring then defaults to opened-only notifications, dropping
-    # resolve mails. Absent notificationPrompts in the JSON means the documented
-    # default ["OPENED","CLOSED"], not "leave unset".
+    # Absent notificationPrompts in the JSON means the documented default
+    # ["OPENED","CLOSED"], not "leave unset".
     prompts = pol.get('notificationPrompts') or ["OPENED", "CLOSED"]
     body['alertStrategy'] = {"notificationPrompts": prompts}
+    return body
+
+def merge_live(body, existing):
+    """Overlay repo-managed keys onto the live maps for a PATCH.
+
+    The updateMask names the whole userLabels and alertStrategy objects, so a
+    body that only contains the managed keys would drop any siblings already
+    set live (extra labels, autoClose, notificationChannelStrategy, …).
+    Start from the live maps (already fetched by the list GET) and overlay.
+    autoClose is written only when the repo JSON set it.
+    """
+    body = json.loads(json.dumps(body))
+    labels = dict(existing.get('userLabels') or {})
+    labels.update(body.get('userLabels') or {})
+    if labels:
+        body['userLabels'] = labels
+    elif 'userLabels' in existing:
+        body['userLabels'] = {}
+    strat = dict(existing.get('alertStrategy') or {})
+    repo_strat = body.get('alertStrategy') or {}
+    if 'notificationPrompts' in repo_strat:
+        strat['notificationPrompts'] = repo_strat['notificationPrompts']
+    if 'autoClose' in repo_strat:
+        strat['autoClose'] = repo_strat['autoClose']
+    if strat:
+        body['alertStrategy'] = strat
     return body
 
 def view(p):
     """The managed fields of a policy, normalised so live and desired compare."""
     c = (p.get('conditions') or [{}])
     pq = c[0].get('conditionPrometheusQueryLanguage', {}) if len(c) == 1 else {}
+    # Missing live notificationPrompts is treated as ["OPENED","CLOSED"], not
+    # as opened-only. Observed in prod: through 2026-11-30 no live policy had
+    # alertStrategy set, but the Nov 16-29 EHDB flood still sent resolve
+    # (CLOSED) mails — 186 mails, open + resolve, from the flapping lag
+    # policy (noetl/ops#401). Unset therefore behaves as OPENED+CLOSED.
+    # Do not change this fallback to ["OPENED"]; that would invent drift.
     strat = (p.get('alertStrategy') or {}).get('notificationPrompts') or ["OPENED", "CLOSED"]
     return {
         "conditions": len(c),
@@ -127,6 +164,22 @@ def short(v):
     s = json.dumps(v, ensure_ascii=False)
     return s if len(s) <= 160 else s[:157] + '..."'
 
+def print_merged_maps(existing, merged):
+    """Show the client-side merge of userLabels and alertStrategy."""
+    for key, managed in (
+        ("userLabels", {"priority"}),
+        ("alertStrategy", {"notificationPrompts"}),
+    ):
+        lv = existing.get(key) or {}
+        mv = merged.get(key) or {}
+        preserved = sorted(k for k in lv if k not in managed)
+        note = f"  preserved: {', '.join(preserved)}" if preserved else "  (no live siblings to preserve)"
+        if lv == mv:
+            print(f"      {key} (merged): unchanged {short(mv)}{note}")
+        else:
+            print(f"      {key} (merged): live {short(lv)}\n"
+                  f"      {' ' * len(key)}          repo/merged {short(mv)}{note}")
+
 selected = [p for p in spec['policies'] if not only or re.search(only, p['displayName'])]
 if only and not selected:
     sys.exit(f"--only {only!r} matched no displayName")
@@ -135,6 +188,7 @@ for pol in selected:
     body = desired(pol)
     existing = by_name.get(pol['displayName'])
     if existing:
+        body = merge_live(body, existing)
         lv, dv = view(existing), view(body)
         diffs = [k for k in dv if lv[k] != dv[k]]
         if not diffs:
@@ -149,6 +203,7 @@ for pol in selected:
                     print(f"      documentation: live {len(lv[k] or '')} chars -> repo {len(dv[k] or '')} chars")
                 else:
                     print(f"      {k}: live {short(lv[k])}\n      {' ' * len(k)}  repo {short(dv[k])}")
+            print_merged_maps(existing, body)
         else:
             print(f"  WOULD CREATE {pol['displayName']}  (severity {body.get('severity','-')}, duration {body['conditions'][0]['conditionPrometheusQueryLanguage']['duration']})")
         continue

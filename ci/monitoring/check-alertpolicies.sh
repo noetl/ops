@@ -194,6 +194,9 @@ for p in pol:
         print(f"  ⚠ QUERY DRIFT on {d!r}")
     if p.get("severity") and p.get("severity") != l.get("severity"):
         print(f"  ⚠ SEVERITY DRIFT on {d!r}: committed={p.get('severity')!r} live={l.get('severity')!r}")
+    # Missing live notificationPrompts is treated as ["OPENED","CLOSED"], not
+    # opened-only: through 2026-11-30 no live policy had alertStrategy, but the
+    # Nov 16-29 EHDB flood still sent resolve (CLOSED) mails (noetl/ops#401).
     want_np = sorted(p.get("notificationPrompts") or ["OPENED", "CLOSED"])
     have_np = sorted((l.get("alertStrategy") or {}).get("notificationPrompts") or ["OPENED", "CLOSED"])
     if want_np != have_np:
