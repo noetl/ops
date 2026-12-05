@@ -19,7 +19,16 @@
 #
 # Env: WORKER_POOL_NAME=ehgraph-ops, feed noetl.commands.ehgraph-ops.>,
 # NOETL_EXECUTION_FAIL_ON_STEP_ERROR=true (a failed kubectl step must fail
-# the run). 1 replica; these playbooks are infrequent.
+# the run). 1 replica and WORKER_MAX_CONCURRENT=1 so two restores cannot
+# delete each other's Job (Codex P2 on #416).
+#
+# Drain: the restore step may run up to 1800s. The worker waits for
+# in-flight commands for NOETL_WORKER_DRAIN_TIMEOUT_SECS seconds on
+# SIGTERM (default 150; see noetl/worker src/worker.rs drain_budget).
+# Set to 1860 so a mid-restore rollout does not abandon the Job, and
+# keep terminationGracePeriodSeconds (2100) and progressDeadlineSeconds
+# (2400) above that so kubelet does not SIGKILL, and the Deployment does
+# not hit ProgressDeadlineExceeded, while the pod is still draining.
 #
 # ⚠ This pool receives no work until the server's NOETL_POOL_ROUTES includes
 # a route for the ehgraph playbooks (e.g. automation/agents/ehgraph/=ehgraph-ops).
@@ -45,7 +54,7 @@ metadata:
     runtime: rust
     worker-pool: ehgraph-ops
 spec:
-  progressDeadlineSeconds: 600
+  progressDeadlineSeconds: 2400
   replicas: 1
   revisionHistoryLimit: 10
   selector:
@@ -78,7 +87,7 @@ spec:
         - name: WORKER_HEARTBEAT_INTERVAL
           value: '15'
         - name: WORKER_MAX_CONCURRENT
-          value: '2'
+          value: '1'
         - name: WORKER_METRICS_BIND
           value: 0.0.0.0:9090
         - name: RUST_LOG
@@ -137,6 +146,8 @@ spec:
           value: 'true'
         - name: NOETL_WASM_RESOLVE_TTL_MS
           value: '30000'
+        - name: NOETL_WORKER_DRAIN_TIMEOUT_SECS
+          value: '1860'
         image: ghcr.io/noetl/ehgraph-ops-worker:6.19.2-kubectl-v1.33.13-45663cd@sha256:b0eb2a5c75d9aeead764535fc450f1505fadadeb62b9462e850da480b80cee3e
         imagePullPolicy: IfNotPresent
         livenessProbe:
@@ -185,7 +196,10 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: noetl-worker-ehgraph-ops
-      terminationGracePeriodSeconds: 180
+      # Above the 1800s restore window and the 1860s drain budget, so a
+      # rollout/eviction does not SIGKILL mid-restore (noetl/worker
+      # drain_budget must stay below this).
+      terminationGracePeriodSeconds: 2100
       tolerations:
       - effect: NoSchedule
         key: kubernetes.io/arch
