@@ -255,15 +255,15 @@ workflow:
         if server == VERTEX_STUB_SERVER:
           endpoint = _s(triage_mcp_endpoint) or (
             _s(noetl_url).rstrip("/")
-            + "/api/mcp/playbook/automation/agents/mcp/vertex-ai-stub/jsonrpc"
+            + "/api/mcp"
           )
-          tool = _s(triage_mcp_tool) or "chat_completion"
+          tool = _s(triage_mcp_tool) or "vertex_ai_stub_chat_completion"
         elif server == VERTEX_AI_SERVER:
           endpoint = _s(triage_mcp_endpoint) or (
             _s(noetl_url).rstrip("/")
-            + "/api/mcp/playbook/automation/agents/mcp/vertex-ai/jsonrpc"
+            + "/api/mcp"
           )
-          tool = _s(triage_mcp_tool) or "chat_completion"
+          tool = _s(triage_mcp_tool) or "vertex_ai_chat_completion"
         else:
           endpoint = endpoint or DEFAULT_OLLAMA_ENDPOINT
           tool = tool or "chat"

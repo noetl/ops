@@ -16,7 +16,23 @@ metadata:
     server. GOOGLE_OAUTH_ACCESS_TOKEN and GOOGLE_APPLICATION_CREDENTIALS
     are supported as local/operator fallbacks.
   agent: true
-  exposes_as_mcp: true
+  expose:
+    mcp:
+      tool: vertex_ai_chat_completion
+      description: Vertex AI / Gemini chat_completion backend for production triage.
+      input_schema:
+        type: object
+        properties:
+          model: { type: string }
+          messages: { type: array }
+          system: { type: string }
+          temperature: { type: number }
+          vertex_project: { type: string }
+          vertex_region: { type: string }
+          vertex_model: { type: string }
+          vertex_credential: { type: string }
+      timeout: 120
+      result_step: vertex_generate_content
   exposed_in_ui: false
   tags:
     - mcp
