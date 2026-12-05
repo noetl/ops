@@ -294,6 +294,28 @@ def _retired_framework_lines(text: str) -> list[int]:
     return sorted(hits)
 
 
+def _retired_framework_template_lines(text: str) -> list[int]:
+    """Text-level counterpart for Helm templates, which are Go-templated and
+    do not parse as YAML.  Flags `framework:` followed by optional quotes and
+    `noetl` (case-insensitive) on any non-comment line."""
+    import re
+    pat = re.compile(r"""(?<![\w-])["']?framework["']?\s*:\s*["']?noetl(?![\w-])""",
+                     re.IGNORECASE)
+    return [i for i, line in enumerate(text.splitlines(), 1)
+            if not line.lstrip().startswith("#") and pat.search(line)]
+
+
+def _retired_framework_files() -> tuple[list[str], list[str]]:
+    """(parsed-YAML files, Helm-template files) the retirement lint covers.
+    Together they are every tracked YAML file under automation/, plus the
+    charts' `.tpl` partials."""
+    yaml_files, templates = [], []
+    for f in tracked("automation/*.yaml", "automation/*.yml"):
+        (templates if is_helm_template(f) else yaml_files).append(f)
+    templates += [f for f in tracked("automation/*.tpl") if is_helm_template(f)]
+    return yaml_files, templates
+
+
 def check_retired_framework() -> bool:
     """Product-fix plan #9.  `kind: agent` with `framework: noetl` is retired: the Rust
     worker's agent tool only knows claude / claude-code / remote, so such a step
@@ -331,10 +353,39 @@ def check_retired_framework() -> bool:
             got = f"error: {exc}"
         if got != want:
             failures.append(f"self-test: {s!r} -> {got}, want {want}")
-    # Helm templates are Go-templated, not YAML (see check_yaml); no playbook
-    # lives in one, and helm lint covers them.
-    files = [f for f in tracked("automation/*.yaml", "automation/*.yml")
-             if not is_helm_template(f)]
+    template_controls = {
+        "tool:\n  framework: noetl\n": [2],
+        "  framework: \"noetl\"\n": [1],
+        "  framework: 'NoETL'  # retired\n": [1],
+        "tool: {kind: agent, framework: noetl}\n": [1],
+        "{{- if .Values.x }}\n  framework: noetl\n{{- end }}\n": [2],
+        "# framework: noetl (retired)\n": [],
+        "    # framework: noetl\n": [],
+        "framework: noetl_v2\n": [],
+        "framework: noetl-next\n": [],
+        "frameworks: noetl\n": [],
+        "my-framework: noetl\n": [],
+        "framework: {{ .Values.framework }}\n": [],
+    }
+    for s, want in template_controls.items():
+        got = _retired_framework_template_lines(s)
+        if got != want:
+            failures.append(f"self-test (template): {s!r} -> {got}, want {want}")
+    files, templates = _retired_framework_files()
+    # Discovery regression: every tracked automation/ YAML file must land in
+    # exactly one bucket, so no file (e.g. a Helm template) escapes the lint.
+    every = set(tracked("automation/*.yaml", "automation/*.yml"))
+    covered = set(files) | set(templates)
+    if every - covered:
+        failures.append(f"discovery: uncovered files {sorted(every - covered)}")
+    if set(files) & set(templates):
+        failures.append(f"discovery: files in both buckets {sorted(set(files) & set(templates))}")
+    if any(is_helm_template(f) for f in files):
+        failures.append("discovery: a Helm template was routed to the YAML parser")
+    for f in templates:
+        with open(f, encoding="utf-8") as fh:
+            for ln in _retired_framework_template_lines(fh.read()):
+                failures.append(f"{f}:{ln}: {RETIRED_FRAMEWORK}")
     for f in files:
         with open(f, encoding="utf-8") as fh:
             try:
@@ -344,7 +395,7 @@ def check_retired_framework() -> bool:
                 continue
         for ln in lines:
             failures.append(f"{f}:{ln}: {RETIRED_FRAMEWORK}")
-    return report("retired-framework", len(files), failures)
+    return report("retired-framework", len(files) + len(templates), failures)
 
 
 def main() -> int:
