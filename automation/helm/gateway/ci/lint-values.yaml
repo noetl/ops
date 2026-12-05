@@ -1,0 +1,6 @@
+# Values used by `helm lint` in ci/checks/validate.py.  The chart has no
+# defaults for the EHDB addresses (they are `required`), so lint supplies
+# placeholders.  Not for deployment.
+env:
+  kvAddr: "ehdb-writer.example.invalid:9107"
+  eventFeedAddr: "ehdb-writer.example.invalid:9105"

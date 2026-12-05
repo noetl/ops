@@ -29,6 +29,15 @@ workload:
   temperature: 0.1
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to canned_chat_completion
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: canned_chat_completion
+
   - step: canned_chat_completion
     desc: Return a canned MCP chat_completion result for pointer-swap validation
     tool:

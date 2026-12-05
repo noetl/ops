@@ -38,6 +38,15 @@ workload:
   ollama_endpoint: "http://ollama.noetl.svc.cluster.local:11434/api/chat"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to ollama_chat_completion
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: ollama_chat_completion
+
   - step: ollama_chat_completion
     desc: Call Ollama /api/chat and return MCP chat_completion shape
     tool:

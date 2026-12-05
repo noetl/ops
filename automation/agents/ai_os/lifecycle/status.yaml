@@ -85,6 +85,8 @@ workflow:
       kind: http
       method: GET
       url: "{{ workload.noetl_url }}/api/catalog/entries?resource_type=playbook"
+      # Retry audit (product-fix plan #8): read-only GET, so the now-real
+      # tool-level retry is safe. max_attempts = total tries (2 = 1 + 1 retry).
       retry:
         max_attempts: 2
         retry_on_status: [502, 503, 504]
