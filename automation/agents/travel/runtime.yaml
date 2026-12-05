@@ -383,9 +383,8 @@ workflow:
   - step: classify_via_vertex_mcp
     desc: Classify intent via the Vertex AI MCP playbook
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/vertex-ai
+      kind: playbook
+      path: automation/agents/mcp/vertex-ai
       payload:
         model: "{{ workload.vertex_model }}"
         messages:
@@ -396,6 +395,9 @@ workflow:
         vertex_project: "{{ workload.vertex_project | default(workload.gcp_project) }}"
         vertex_region: "{{ workload.vertex_region }}"
         vertex_model: "{{ workload.vertex_model }}"
+      return_result: true
+      result_step: vertex_generate_content
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -411,9 +413,8 @@ workflow:
   - step: classify_via_ollama_mcp
     desc: Classify intent via the Ollama MCP playbook
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/ollama
+      kind: playbook
+      path: automation/agents/mcp/ollama
       payload:
         method: tools/call
         tool: chat_completion
@@ -425,6 +426,10 @@ workflow:
           temperature: 0
           model: "{{ workload.ollama_model }}"
           ollama_endpoint: "{{ workload.ollama_bridge_url }}"
+      return_result: true
+      result_step: ollama_chat_completion
+      # local/CPU Ollama inference can be slow on a cold model.
+      timeout: 300
     next:
       spec: { mode: exclusive }
       arcs:
@@ -619,7 +624,11 @@ workflow:
         requested = (requested_provider or "openai").strip().lower()
         if requested == "ollama":
             ollama_envelope = ollama_result if isinstance(ollama_result, dict) else {}
-            ollama_context = ollama_envelope.get("data") if isinstance(ollama_envelope.get("data"), dict) else ollama_envelope
+            # `kind: playbook` + return_result hands back the MCP result itself
+            # (`{content, text, _meta, data: {_meta, ...}}`); only unwrap `data`
+            # for a legacy agent envelope that carries no MCP text.
+            ollama_is_mcp = "text" in ollama_envelope or "content" in ollama_envelope
+            ollama_context = ollama_envelope.get("data") if not ollama_is_mcp and isinstance(ollama_envelope.get("data"), dict) else ollama_envelope
             text, is_error, provider_error = _extract_ollama_text_from_context(ollama_context)
 
             text = _strip_fences(text)
@@ -669,7 +678,10 @@ workflow:
                 result = _normalise({}, requested=requested, effective="openai", fallback_reason="empty http classifier result")
         else:
             vertex_envelope = vertex_result if isinstance(vertex_result, dict) else {}
-            vertex_context = vertex_envelope.get("data") if isinstance(vertex_envelope.get("data"), dict) else vertex_envelope
+            # See the ollama branch: the playbook tool returns the MCP result
+            # directly, so don't descend into its own `data` sub-object.
+            vertex_is_mcp = "text" in vertex_envelope or "content" in vertex_envelope
+            vertex_context = vertex_envelope.get("data") if not vertex_is_mcp and isinstance(vertex_envelope.get("data"), dict) else vertex_envelope
             text, is_error, provider_error = _extract_vertex_text_from_context(vertex_context)
 
             text = _strip_fences(text)
@@ -755,9 +767,8 @@ workflow:
   - step: duffel_via_mcp_flights
     desc: Call Duffel MCP search_offers via a NoETL agent hop
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/duffel
+      kind: playbook
+      path: automation/agents/mcp/duffel
       payload:
         method: tools/call
         tool: search_offers
@@ -768,6 +779,9 @@ workflow:
           departure_date: "{{ classify_intent.departureDate | default('2026-07-15') }}"
           adults: "{{ classify_intent.adults | default(1) }}"
           cabin_class: economy
+      return_result: true
+      result_step: duffel_dispatch
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -779,9 +793,8 @@ workflow:
   - step: amadeus_via_mcp_flights
     desc: Call Amadeus MCP search_flights via a NoETL agent hop
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/amadeus
+      kind: playbook
+      path: automation/agents/mcp/amadeus
       payload:
         method: tools/call
         tool: search_flights
@@ -790,6 +803,9 @@ workflow:
           destination: "{{ classify_intent.destination | default('JFK') }}"
           departureDate: "{{ classify_intent.departureDate | default('2026-07-15') }}"
           adults: "{{ classify_intent.adults | default(1) }}"
+      return_result: true
+      result_step: amadeus_search_flights
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1014,15 +1030,17 @@ workflow:
   - step: amadeus_via_mcp_locations
     desc: Call Amadeus MCP search_locations via a NoETL agent hop
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/amadeus
+      kind: playbook
+      path: automation/agents/mcp/amadeus
       payload:
         method: tools/call
         tool: search_locations
         arguments:
           keyword: "{{ classify_intent.keyword | default(classify_intent.city) | default(classify_intent.origin) | default(workload.query) }}"
           subType: AIRPORT,CITY
+      return_result: true
+      result_step: amadeus_search_locations
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1036,9 +1054,8 @@ workflow:
   - step: enrich_google_places_locations
     desc: Best-effort Google Places enrichment for Amadeus locations
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/google-places
+      kind: playbook
+      path: automation/agents/mcp/google-places
       payload:
         method: tools/call
         tool: search_text
@@ -1046,7 +1063,12 @@ workflow:
           intent: locations
           query: "{{ workload.query }}"
           max_enrichments: 10
-          items: "{{ amadeus_via_mcp_locations.data.data.items | default(amadeus_via_mcp_locations.data.items) | default([]) }}"
+          items: "{{ amadeus_via_mcp_locations.data.items | default([]) }}"
+      return_result: true
+      result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1208,9 +1230,8 @@ workflow:
   - step: amadeus_via_mcp_hotels
     desc: Call Amadeus MCP search_hotels via a NoETL agent hop
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/amadeus
+      kind: playbook
+      path: automation/agents/mcp/amadeus
       payload:
         method: tools/call
         tool: search_hotels
@@ -1218,6 +1239,9 @@ workflow:
           cityCode: "{{ classify_intent.cityCode or 'NYC' }}"
           checkInDate: "{{ classify_intent.departureDate or '2026-07-15' }}"
           checkOutDate: "{{ classify_intent.departureDate or '2026-07-15' }}"
+      return_result: true
+      result_step: amadeus_search_hotels
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1231,9 +1255,8 @@ workflow:
   - step: enrich_google_places_hotels
     desc: Best-effort Google Places enrichment for Amadeus hotels
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/google-places
+      kind: playbook
+      path: automation/agents/mcp/google-places
       payload:
         method: tools/call
         tool: search_text
@@ -1241,7 +1264,12 @@ workflow:
           intent: hotels
           query: "{{ workload.query }}"
           max_enrichments: 10
-          items: "{{ amadeus_via_mcp_hotels.data.data.items | default(amadeus_via_mcp_hotels.data.items) | default([]) }}"
+          items: "{{ amadeus_via_mcp_hotels.data.items | default([]) }}"
+      return_result: true
+      result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1417,9 +1445,8 @@ workflow:
   - step: amadeus_via_mcp_activities
     desc: Call Amadeus MCP search_activities via a NoETL agent hop
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/amadeus
+      kind: playbook
+      path: automation/agents/mcp/amadeus
       payload:
         method: tools/call
         tool: search_activities
@@ -1427,6 +1454,9 @@ workflow:
           latitude: "{{ classify_intent.latitude or 40.7128 }}"
           longitude: "{{ classify_intent.longitude or -74.0060 }}"
           radius: 5
+      return_result: true
+      result_step: amadeus_search_activities
+      timeout: 180
     next:
       spec: { mode: exclusive }
       arcs:
@@ -1440,9 +1470,8 @@ workflow:
   - step: enrich_google_places_activities
     desc: Best-effort Google Places enrichment for Amadeus activities
     tool:
-      kind: agent
-      framework: noetl
-      entrypoint: automation/agents/mcp/google-places
+      kind: playbook
+      path: automation/agents/mcp/google-places
       payload:
         method: tools/call
         tool: search_text
@@ -1450,7 +1479,12 @@ workflow:
           intent: activities
           query: "{{ workload.query }}"
           max_enrichments: 10
-          items: "{{ amadeus_via_mcp_activities.data.data.items | default(amadeus_via_mcp_activities.data.items) | default([]) }}"
+          items: "{{ amadeus_via_mcp_activities.data.items | default([]) }}"
+      return_result: true
+      result_step: google_places_dispatch
+      # up to max_enrichments (10) sequential Places calls, each a token
+      # fetch (10 s) + searchText (20 s) worst case: ~300 s plus headroom.
+      timeout: 420
     next:
       spec: { mode: exclusive }
       arcs:
