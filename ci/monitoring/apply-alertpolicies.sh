@@ -196,10 +196,16 @@ def short(v):
     s = json.dumps(v, ensure_ascii=False)
     return s if len(s) <= 160 else s[:157] + '..."'
 
-def print_merged_maps(existing, merged):
-    """Show the client-side merge of userLabels and alertStrategy."""
+def print_merged_maps(existing, merged, label_keys):
+    """Show the client-side merge of userLabels and alertStrategy.
+
+    label_keys must be the repo-managed userLabels keys from desired()
+    (before merge_live). Computing them from `merged` would classify
+    preserved live siblings as managed and print "no live siblings to
+    preserve" even when they were kept (Codex P3 on noetl/ops#402).
+    """
     for key, managed in (
-        ("userLabels", managed_label_keys(merged)),
+        ("userLabels", set(label_keys)),
         ("alertStrategy", {"notificationPrompts"}),
     ):
         lv = existing.get(key) or {}
@@ -236,7 +242,7 @@ for pol in selected:
                     print(f"      documentation: live {len(lv[k] or '')} chars -> repo {len(dv[k] or '')} chars")
                 else:
                     print(f"      {k}: live {short(lv[k])}\n      {' ' * len(k)}  repo {short(dv[k])}")
-            print_merged_maps(existing, body)
+            print_merged_maps(existing, body, keys)
         else:
             print(f"  WOULD CREATE {pol['displayName']}  (severity {body.get('severity','-')}, duration {body['conditions'][0]['conditionPrometheusQueryLanguage']['duration']})")
         continue

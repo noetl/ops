@@ -5,11 +5,12 @@ Covers a synthetic policy with a policy-level `userLabels` map (noetl/ops#401):
   * create body includes the map's labels plus the top-level priority
   * top-level priority wins when the map also sets it
   * an update whose live label differs is NOT "unchanged"; unknown live keys survive
+  * --dry-run wording reports preserved extra live labels (not 'no siblings')
   * check-alertpolicies.sh --live logic reports the same drift
 No network, no gcloud. The scripts are bash wrappers around embedded Python, so
 the embedded blocks are extracted and exercised directly.
 """
-import json, os, re, subprocess, sys, tempfile
+import contextlib, io, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -20,13 +21,14 @@ def heredoc(path, nth=0, marker="PY"):
     return blocks[nth]
 
 apply_src = heredoc(HERE / "apply-alertpolicies.sh")
-fn_src = apply_src[apply_src.index("def desired("):apply_src.index("def short(")]
+fn_src = apply_src[apply_src.index("def desired("):apply_src.index("\nselected = ")]
 ns = {"json": json, "sys": sys,
       "SEVERITIES": {"CRITICAL", "ERROR", "WARNING"},
       "spec": {"notificationChannels": ["projects/p/notificationChannels/1"]}}
 exec(fn_src, ns)
-desired, merge_live, view, managed_label_keys = (
-    ns["desired"], ns["merge_live"], ns["view"], ns["managed_label_keys"])
+desired, merge_live, view, managed_label_keys, print_merged_maps = (
+    ns["desired"], ns["merge_live"], ns["view"], ns["managed_label_keys"],
+    ns["print_merged_maps"])
 
 fails = []
 def check(cond, msg):
@@ -100,6 +102,37 @@ check("USER-LABEL DRIFT" not in out, "checker clean when managed labels match")
 out = run_checker({"team": "ehdb", "priority": "p4"})
 check("USER-LABEL DRIFT" in out and "priority" in out,
       "checker: top-level priority (p2) wins over map priority (p4)")
+
+# --dry-run wording: managed keys come from desired(), not the merged body
+def captured(existing, merged, label_keys):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        print_merged_maps(existing, merged, label_keys)
+    return buf.getvalue()
+
+ex = live_of({"team": "old", "priority": "p2", "owner": "someone"})
+desired_body = desired(pol)
+repo_keys = managed_label_keys(desired_body)
+m = merge_live(desired_body, ex)
+out = captured(ex, m, repo_keys)
+# The userLabels paragraph is what this P3 is about; alertStrategy may still
+# correctly say "no live siblings" when only notificationPrompts is present.
+ul = out.split("alertStrategy")[0]
+check("preserved: owner" in ul,
+      f"dry-run wording reports the extra live label as preserved (got {out!r})")
+check("no live siblings to preserve" not in ul,
+      "userLabels wording does not falsely claim no siblings when one was kept")
+# the bug: keys taken from the already-merged body classify owner as managed
+bug_out = captured(ex, m, managed_label_keys(m))
+bug_ul = bug_out.split("alertStrategy")[0]
+check("no live siblings to preserve" in bug_ul,
+      "sanity: computing keys from merged body is the false wording we fixed")
+
+ex2 = live_of({"team": "old", "priority": "p2"})
+m2 = merge_live(desired(pol), ex2)
+out = captured(ex2, m2, repo_keys)
+check("no live siblings to preserve" in out,
+      "dry-run wording when there are no extra live labels")
 
 if fails:
     sys.exit(f"{len(fails)} check(s) failed")
