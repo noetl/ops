@@ -18,9 +18,11 @@
 # --dry-run issues ONE GET (list policies) and nothing else: it is safe to run
 # with read-only credentials and is the way to see live drift.
 #
-# Managed fields: displayName, combiner, enabled, conditions (PromQL query,
-# duration, evaluationInterval), notificationChannels, documentation,
-# severity, userLabels.priority, alertStrategy.notificationPrompts.
+# Managed fields: displayName, combiner, enabled, conditions (condition
+# displayName, PromQL query, duration, evaluationInterval),
+# notificationChannels, documentation (content and mimeType), severity,
+# userLabels (priority today; any other labels the JSON starts managing),
+# alertStrategy.notificationPrompts.
 # Per-policy JSON keys: severity (CRITICAL|ERROR|WARNING), priority (p1..p4),
 # notificationPrompts (default ["OPENED","CLOSED"]; ["OPENED"] = no resolve mail).
 #
@@ -146,14 +148,20 @@ def view(p):
     # policy (noetl/ops#401). Unset therefore behaves as OPENED+CLOSED.
     # Do not change this fallback to ["OPENED"]; that would invent drift.
     strat = (p.get('alertStrategy') or {}).get('notificationPrompts') or ["OPENED", "CLOSED"]
+    doc = p.get('documentation') or {}
     return {
         "conditions": len(c),
         "combiner": p.get('combiner'),
         "enabled": p.get('enabled', True),
+        # Condition displayName and documentation mimeType are repo-managed
+        # (desired() writes both). Omit them here and a live-only rename or
+        # mimeType change would look identical and be skipped on apply.
+        "conditionDisplayName": c[0].get('displayName') if len(c) == 1 else None,
         "query": pq.get('query'),
         "duration": pq.get('duration', '0s'),
         "evaluationInterval": pq.get('evaluationInterval'),
-        "documentation": (p.get('documentation') or {}).get('content'),
+        "documentation": doc.get('content'),
+        "documentationMimeType": doc.get('mimeType'),
         "notificationChannels": sorted(p.get('notificationChannels', [])),
         "severity": p.get('severity', 'SEVERITY_UNSPECIFIED'),
         "priority": (p.get('userLabels') or {}).get('priority'),
