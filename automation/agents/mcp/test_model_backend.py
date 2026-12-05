@@ -29,12 +29,15 @@ LEGACY_KEYS = ("status", "server", "endpoint", "tool", "model", "source_hint")
 
 
 def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_mcp_tool, noetl_url):
-    """Verbatim copy of the resolver that shipped inline in
-    ``automation/agents/troubleshoot/diagnose_execution.yaml:236-295``.
-    Kept as a frozen oracle; do not "improve" it."""
+    """Verbatim copy of the resolver that ships inline in
+    ``automation/agents/troubleshoot/diagnose_execution.yaml``
+    (step ``resolve_triage_backend``). Kept as a frozen oracle; do not
+    "improve" it. Updated once, deliberately, for product-fix plan #3: the Ollama
+    branch moved off the retired ollama-bridge JSON-RPC service onto the
+    ``mcp/ollama`` playbook-as-MCP route (tool ``chat_completion``)."""
     DEFAULT_SERVER_ = "mcp/ollama"
     DEFAULT_MODEL_ = "gemma3:4b"
-    DEFAULT_OLLAMA_ENDPOINT_ = "http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc"
+    DEFAULT_OLLAMA_PLAYBOOK_PATH_ = "automation/agents/mcp/ollama"
     VERTEX_STUB_SERVER_ = "mcp/vertex-ai-stub"
     VERTEX_AI_SERVER_ = "mcp/vertex-ai"
 
@@ -52,8 +55,11 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
         endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp/playbook/automation/agents/mcp/vertex-ai/jsonrpc")
         tool = tool or "chat_completion"
     else:
-        endpoint = endpoint or DEFAULT_OLLAMA_ENDPOINT_
-        tool = tool or "chat"
+        endpoint = endpoint or (
+            _s(noetl_url).rstrip("/")
+            + "/api/mcp/playbook/" + DEFAULT_OLLAMA_PLAYBOOK_PATH_ + "/jsonrpc"
+        )
+        tool = tool or "chat_completion"
     return {
         "status": "ok",
         "server": server,
@@ -72,8 +78,11 @@ class DefaultIsUnchanged(unittest.TestCase):
         got = resolve_model_backend(noetl_url=NOETL_URL, env={})
         self.assertEqual(got["server"], DEFAULT_SERVER)
         self.assertEqual(got["model"], DEFAULT_MODEL)
-        self.assertEqual(got["endpoint"], DEFAULT_OLLAMA_ENDPOINT)
-        self.assertEqual(got["tool"], "chat")
+        self.assertEqual(
+            got["endpoint"],
+            NOETL_URL + "/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc",
+        )
+        self.assertEqual(got["tool"], "chat_completion")
         self.assertEqual(got["source_hint"], "ollama")
 
     def test_differential_against_frozen_oracle(self):
@@ -98,6 +107,35 @@ class DefaultIsUnchanged(unittest.TestCase):
         # is indistinguishable from a broken loop.
         self.assertEqual(checked, len(servers) * len(models) * len(endpoints) * len(tools))
         print(f"\n    differential cases checked: {checked}")
+
+
+class OllamaUsesPlaybookMcpRoute(unittest.TestCase):
+    """product-fix plan #3: Ollama is reached through the mcp/ollama playbook, never
+    the retired ollama-bridge JSON-RPC service."""
+
+    def test_ollama_mirrors_vertex_route_shape(self):
+        ollama = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "ollama"})
+        vertex = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "vertex"})
+        self.assertEqual(ollama["tool"], vertex["tool"])
+        self.assertEqual(
+            ollama["endpoint"].replace("/mcp/ollama/", "/mcp/vertex-ai/"),
+            vertex["endpoint"],
+        )
+
+    def test_no_bridge_url_anywhere_in_default_resolution(self):
+        got = resolve_model_backend(noetl_url=NOETL_URL, env={})
+        self.assertNotIn("ollama-bridge", got["endpoint"])
+        self.assertNotIn(":8765", got["endpoint"])
+
+    def test_trailing_slash_on_noetl_url(self):
+        got = resolve_model_backend(noetl_url=NOETL_URL + "/", env={})
+        self.assertEqual(
+            got["endpoint"],
+            NOETL_URL + "/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc",
+        )
+
+    def test_default_ollama_server_points_at_native_chat_api(self):
+        self.assertTrue(DEFAULT_OLLAMA_ENDPOINT.endswith(":11434/api/chat"))
 
 
 class FlagSelectsBackend(unittest.TestCase):

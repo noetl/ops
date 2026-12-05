@@ -11,17 +11,20 @@ metadata:
        (gemma2:2b runs fine on commodity CPU at ~200ms inference).
     2. **Pull gemma2:2b** (or whichever model is configured) into the
        Ollama pod's model store.
-    3. **Enable ollamaBridge sidecar** via helm upgrade, flipping
-       `ollamaBridge.enabled` to true on the noetl chart.
-    4. **Verify reachability** — bridge → Ollama health check.
+    3. **Smoke test** — `ollama list` inside the Ollama pod.
+
+    kubectl is the only owner of the Ollama resources; nothing here
+    uses Helm. Agents call Ollama's native `/api/chat` through the
+    automation/agents/mcp/ollama playbook. The old ollama-bridge
+    sidecar (Helm `ollamaBridge.enabled`) is retired (product-fix plan #3).
 
     After this completes, ``noetl run tests/spike/spike_e2e_test``
     should run GREEN with a real diagnosis attached via Gap 4.1 +
     the troubleshoot agent + the cheap-first Ollama path.
 
     **Idempotent**: re-running is safe. ``kubectl apply`` reconciles
-    the manifests, helm upgrade reuses the existing release, and
-    the model-pull step skips if the model is already present.
+    the manifests and the model-pull step skips if the model is
+    already present.
 
     **Optional-dependency contract still holds**: this playbook
     *adds* the AI subsystem to a cluster that didn't have it; it
@@ -40,7 +43,6 @@ metadata:
   tags:
     - ai-os
     - ollama
-    - mcp-bridge
     - lifecycle
 
 executor:
@@ -61,8 +63,8 @@ workload:
     # for clusters with multiple classes (e.g. "standard-rwx" on
     # GKE Filestore).
     storage_class: ""
-    # Service name for in-cluster DNS. The default matches what the
-    # bridge's ``OLLAMA_URL`` env var points at.
+    # Service name for in-cluster DNS. The default matches the
+    # ollama_endpoint default in automation/agents/mcp/ollama.yaml.
     service_name: "ollama"
     service_port: 11434
     # Model to pre-pull after the pod is ready. Set to empty string
@@ -79,18 +81,6 @@ workload:
     # an empty PVC + first model pull can take 60–90s on commodity
     # nodes.
     ready_timeout_seconds: 300
-
-  bridge:
-    # Helm release name for the noetl chart. Match what's currently
-    # deployed (default: "noetl" in the noetl namespace).
-    helm_release: "noetl"
-    # Path to the noetl chart on disk. Operators may override when
-    # working off a release artifact instead of the in-tree chart.
-    helm_chart: "repos/ops/automation/helm/noetl"
-    # Where to fetch existing helm values before merging the bridge
-    # block. Empty → call ``helm get values`` and use whatever's
-    # currently deployed.
-    existing_values_file: ""
 
   # Local-terminal context guard. Skipped when running in-cluster
   # (KUBERNETES_SERVICE_HOST set). Override for non-default kube
@@ -314,127 +304,44 @@ workflow:
           echo "OK: $MODEL is now available"
     next:
       arcs:
-        - step: enable_bridge
-
-  # ---------------------------------------------------------------------
-  # 4. Flip ollamaBridge.enabled=true via helm upgrade
-  # ---------------------------------------------------------------------
-  - step: enable_bridge
-    desc: Helm-upgrade the noetl chart with ollamaBridge.enabled=true
-    tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          NAMESPACE='{{ workload.namespace }}'
-          RELEASE='{{ workload.bridge.helm_release }}'
-          CHART='{{ workload.bridge.helm_chart }}'
-          OLLAMA_SVC='{{ workload.ollama.service_name }}'
-          OLLAMA_PORT='{{ workload.ollama.service_port }}'
-
-          # Pull current values (operator's existing overrides) so we
-          # don't accidentally reset them. helm get values returns
-          # only user-supplied values; defaults from values.yaml are
-          # added back automatically on upgrade.
-          existing=$(mktemp)
-          trap 'rm -f "${existing:-}"' EXIT
-
-          if helm get values "$RELEASE" -n "$NAMESPACE" -o yaml \
-              > "$existing" 2>/dev/null; then
-            echo "INFO: merging into existing helm values for $RELEASE"
-          else
-            echo "INFO: no existing release '$RELEASE' found; creating fresh"
-            echo "{}" > "$existing"
-          fi
-
-          # Append the bridge block. We use `--set` flags rather than
-          # editing the values file in place — safer round-trip and
-          # easier to audit.
-          helm upgrade --install "$RELEASE" "$CHART" \
-            --namespace "$NAMESPACE" \
-            --create-namespace \
-            -f "$existing" \
-            --set ollamaBridge.enabled=true \
-            --set "ollamaBridge.ollama.url=http://${OLLAMA_SVC}.${NAMESPACE}.svc.cluster.local:${OLLAMA_PORT}" \
-            --reuse-values
-
-          echo "OK: helm upgrade applied with ollamaBridge.enabled=true"
-    next:
-      arcs:
-        - step: wait_bridge_ready
-
-  # ---------------------------------------------------------------------
-  # 5. Wait for the bridge sidecar to be Ready
-  # ---------------------------------------------------------------------
-  - step: wait_bridge_ready
-    desc: Wait for the ollama-bridge pod to become Ready
-    tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          NAMESPACE='{{ workload.namespace }}'
-
-          echo "Waiting up to 120s for ollama-bridge pod to become ready..."
-          kubectl -n "$NAMESPACE" wait \
-            --for=condition=ready pod \
-            -l app=ollama-bridge \
-            --timeout=120s
-
-          echo "OK: ollama-bridge pod is ready"
-          kubectl -n "$NAMESPACE" get pod -l app=ollama-bridge
-    next:
-      arcs:
         - step: verify_reachability
 
   # ---------------------------------------------------------------------
-  # 6. End-to-end reachability: bridge → Ollama via the JSON-RPC surface
+  # 4. Smoke: the Ollama server answers and lists the configured model
   # ---------------------------------------------------------------------
   - step: verify_reachability
-    desc: Call the bridge's tools/list to confirm Ollama is reachable
+    desc: Smoke-test Ollama with `ollama list` inside the pod
     tool:
       kind: shell
       cmds:
         - |
           set -euo pipefail
           NAMESPACE='{{ workload.namespace }}'
+          MODEL='{{ workload.ollama.model }}'
+          SERVICE_NAME='{{ workload.ollama.service_name }}'
+          SERVICE_PORT='{{ workload.ollama.service_port }}'
 
-          # Smoke the bridge → Ollama path via Python (always available
-          # in the noetl image — much more portable than wget/curl).
-          # `python -c` runs an inline script that POSTs the JSON-RPC
-          # tools/list call to the bridge's /healthz peer endpoint
-          # and exits non-zero on any error.
-          BRIDGE_POD=$(kubectl -n "$NAMESPACE" get pod -l app=ollama-bridge \
+          POD=$(kubectl -n "$NAMESPACE" get pod -l app=ollama \
             -o jsonpath='{.items[0].metadata.name}')
 
-          echo "Calling bridge /jsonrpc tools/list..."
-          # Use the bridge's own python runtime — the noetl image is
-          # built with python3 + stdlib so this works without any
-          # additional shipped binaries.
-          kubectl -n "$NAMESPACE" exec "$BRIDGE_POD" -- \
-            python3 -c "
-          import json
-          import urllib.request
+          # `ollama list` talks to the server's HTTP API, so a clean
+          # exit proves the server is up and serving.
+          echo "Running 'ollama list' in $POD..."
+          LIST=$(kubectl -n "$NAMESPACE" exec "$POD" -- ollama list)
+          echo "$LIST"
 
-          req = urllib.request.Request(
-            'http://localhost:8765/jsonrpc',
-            data=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}).encode(),
-            headers={'Content-Type': 'application/json'},
-            method='POST',
-          )
-          with urllib.request.urlopen(req, timeout=10) as r:
-            body = json.loads(r.read())
-          tools = (body.get('result') or {}).get('tools') or []
-          print('Bridge tools/list returned', len(tools), 'tools:', [t.get('name') for t in tools])
-          if not tools:
-            print('WARN: tools list is empty')
-            raise SystemExit(1)
-          "
+          if [ -n "$MODEL" ] && ! printf '%s\n' "$LIST" | grep -q "$MODEL"; then
+            echo "ERROR: model $MODEL is not listed by ollama"
+            exit 1
+          fi
 
-          echo "OK: bridge JSON-RPC reachable + tools/list returned"
+          echo "OK: Ollama is serving"
           echo
-          echo "AI-OS deployment complete. The spike e2e smoke should"
-          echo "now run GREEN with a real diagnosis attached. Try:"
+          echo "AI-OS deployment complete. Agents reach Ollama through the"
+          echo "automation/agents/mcp/ollama playbook, which calls"
+          echo "  http://${SERVICE_NAME}.${NAMESPACE}.svc.cluster.local:${SERVICE_PORT}/api/chat"
+          echo "The spike e2e smoke should now run GREEN with a real"
+          echo "diagnosis attached. Try:"
           echo "  noetl run tests/spike/spike_e2e_test --runtime distributed --json"
     next:
       arcs:

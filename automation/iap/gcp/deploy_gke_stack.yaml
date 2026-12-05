@@ -31,7 +31,10 @@ workload:
   deploy_postgres: true
   deploy_nats: true
   deploy_clickhouse: true
-  deploy_noetl: true
+  deploy_noetl: false        # ⚠ RETIRED -- deploy_noetl helm-installed the deleted Python
+                             # chart automation/helm/noetl.  Setting this true now fails
+                             # the deploy_noetl step.  Deploy the Rust stack from
+                             # ci/manifests/noetl/ instead.  See product-fix plan #3.
   deploy_gateway: true
 
   # Build control - which images to build (only relevant when build_images=true)
@@ -149,7 +152,8 @@ workflow:
           echo ""
           echo "Deploy toggles (all default to true except gateway):"
           echo "  create_cluster, create_artifact_registry, build_images,"
-          echo "  deploy_postgres, deploy_nats, deploy_clickhouse, deploy_noetl"
+          echo "  deploy_postgres, deploy_nats, deploy_clickhouse"
+          echo "  deploy_noetl            - RETIRED, must stay false (deleted Python chart; product-fix plan #3)"
           echo "  deploy_gateway          - Deploy Gateway (default: true)"
           echo "  init_noetl_schema       - Initialize NoETL schema (runs even if postgres exists)"
           echo ""
@@ -983,22 +987,21 @@ workflow:
       kind: shell
       cmds:
         - |
-          echo "Deploying NoETL..."
-          helm upgrade --install noetl ./automation/helm/noetl \
-            --namespace noetl \
-            --create-namespace \
-            --set image.repository={{ vars.noetl_image }} \
-            --set image.tag={{ workload.noetl_image_tag }} \
-            --set image.pullPolicy=IfNotPresent \
-            --set externalService.enabled=false \
-            --set persistence.data.enabled=false \
-            --set persistence.logs.enabled=false \
-            --set workerPool.enabled=false \
-            --set ingress.enabled=false \
-            --set-string secrets.postgresPassword=REPLACE_ME_LOCAL_DEV_ONLY \
-            --set-string secrets.noetlPassword=REPLACE_ME_LOCAL_DEV_ONLY
-          kubectl wait --for=condition=ready pod -l app=noetl-server -n noetl --timeout=300s || true
-          kubectl wait --for=condition=ready pod -l app=noetl-worker -n noetl --timeout=300s || true
+          # RETIRED PATH -- refuses to run.  product-fix plan #3.
+          #
+          # This step helm-installed automation/helm/noetl, the legacy Python chart.
+          # Its server and worker Deployments rendered `command: ["python"]` with
+          # `-m noetl.server` / `-m noetl.worker`, modules that no longer exist, so
+          # every install produced crash-looping pods.  The chart has been deleted.
+          # NoETL is Rust-only: deploy from ci/manifests/noetl/ (GKE / prod) or
+          # automation/development/noetl.yaml (local kind).
+          echo "ERROR: deploy_noetl installed the retired PYTHON helm chart automation/helm/noetl,"
+          echo "  which has been deleted (product-fix plan #3). Its server/worker ran"
+          echo "  python -m noetl.server / noetl.worker, which no longer exist."
+          echo "  Deploy the Rust stack instead:"
+          echo "    GKE / prod: kubectl apply the manifests under ci/manifests/noetl/"
+          echo "    local kind: noetl run automation/development/noetl.yaml"
+          exit 1
     next:
       spec:
         mode: exclusive

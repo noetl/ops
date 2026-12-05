@@ -7,10 +7,12 @@ metadata:
     Tear down the AI infrastructure deployed by
     automation/agents/ai_os/lifecycle/deploy:
 
-    1. Helm-upgrade the noetl chart with ``ollamaBridge.enabled=false``
-       — removes the bridge Deployment + Service.
-    2. Delete the Ollama Deployment + Service.
-    3. Optionally delete the Ollama PVC (preserve_data flag).
+    1. Delete the Ollama Deployment + Service.
+    2. Optionally delete the Ollama PVC (preserve_data flag).
+
+    kubectl is the only owner of the Ollama resources; nothing here
+    uses Helm. (The old Helm ollama-bridge step is gone with the
+    retired bridge, product-fix plan #3.)
 
     The optional-dependency contract means deleting the AI subsystem
     leaves noetl core running unaffected. Use this when you want to
@@ -36,9 +38,6 @@ executor:
 
 workload:
   namespace: noetl
-  bridge:
-    helm_release: "noetl"
-    helm_chart: "repos/ops/automation/helm/noetl"
   ollama:
     # Set to false to also delete the PVC (model store). True
     # preserves the PVC so a re-deploy doesn't have to re-pull
@@ -47,18 +46,18 @@ workload:
   expected_kube_context: "kind-noetl"
 
 workflow:
-  - step: disable_bridge
-    desc: Helm-upgrade with ollamaBridge.enabled=false (removes bridge Deployment + Service)
+  - step: delete_ollama
+    desc: Delete the Ollama Deployment + Service (and PVC unless preserved)
     tool:
       kind: shell
       cmds:
         - |
           set -euo pipefail
           NAMESPACE='{{ workload.namespace }}'
-          RELEASE='{{ workload.bridge.helm_release }}'
-          CHART='{{ workload.bridge.helm_chart }}'
+          PRESERVE_DATA='{{ workload.ollama.preserve_data }}'
           EXPECTED_CONTEXT='{{ workload.expected_kube_context }}'
 
+          # Kube-context guard (moved here from the removed Helm step).
           if [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
             echo "INFO: running in-cluster; skipping kube-context check"
           else
@@ -69,31 +68,6 @@ workflow:
               exit 1
             fi
           fi
-
-          if ! helm status "$RELEASE" -n "$NAMESPACE" >/dev/null 2>&1; then
-            echo "INFO: release '$RELEASE' not found; nothing to disable"
-            exit 0
-          fi
-
-          helm upgrade "$RELEASE" "$CHART" \
-            --namespace "$NAMESPACE" \
-            --reuse-values \
-            --set ollamaBridge.enabled=false
-
-          echo "OK: ollamaBridge.enabled=false applied"
-    next:
-      arcs:
-        - step: delete_ollama
-
-  - step: delete_ollama
-    desc: Delete the Ollama Deployment + Service (and PVC unless preserved)
-    tool:
-      kind: shell
-      cmds:
-        - |
-          set -euo pipefail
-          NAMESPACE='{{ workload.namespace }}'
-          PRESERVE_DATA='{{ workload.ollama.preserve_data }}'
 
           # Idempotent deletes — `--ignore-not-found` so re-running
           # against an already-clean cluster doesn't error.

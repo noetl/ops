@@ -4,11 +4,13 @@ metadata:
   name: chat_completion
   path: automation/agents/mcp/ollama
   description: |
-    Ollama MCP backend for in-cluster local inference. It wraps the
-    existing ollama-bridge JSON-RPC service and exposes the same
-    chat_completion contract as automation/agents/mcp/vertex-ai, so
-    travel and future agents can call Ollama through a NoETL playbook
-    hop instead of reaching directly into the bridge service.
+    Ollama MCP backend for in-cluster local inference. It calls the
+    Ollama server's native /api/chat endpoint directly and exposes the
+    same chat_completion contract as automation/agents/mcp/vertex-ai, so
+    travel, troubleshoot and future agents can call Ollama through a
+    NoETL playbook hop (/api/mcp/playbook/automation/agents/mcp/ollama).
+    The old ollama-bridge JSON-RPC service is retired; a /jsonrpc
+    endpoint is rejected with a migration error.
   agent: true
   exposes_as_mcp: true
   exposed_in_ui: false
@@ -31,19 +33,17 @@ workload:
   tool: "chat_completion"
   arguments: {}
 
-  # Existing in-cluster bridge endpoint. The bridge's raw tool is named
-  # `chat`; this playbook translates the public chat_completion surface
-  # into that bridge call.
-  ollama_endpoint: "http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc"
+  # In-cluster Ollama server (kubectl-managed by
+  # automation/agents/ai_os/lifecycle/deploy.yaml), native chat API.
+  ollama_endpoint: "http://ollama.noetl.svc.cluster.local:11434/api/chat"
 
 workflow:
   - step: ollama_chat_completion
-    desc: Call ollama-bridge and return MCP chat_completion shape
+    desc: Call Ollama /api/chat and return MCP chat_completion shape
     tool:
       kind: python
       code: |
         import json
-        import time
         import urllib.error
         import urllib.request
 
@@ -87,19 +87,24 @@ workflow:
               normalised.append({"role": role, "content": text})
           return normalised or [{"role": "user", "content": "ping"}]
 
-        def _extract_text(mcp_result):
-          if not isinstance(mcp_result, dict):
-            return ""
-          content = mcp_result.get("content")
-          if isinstance(content, list):
-            texts = []
-            for item in content:
-              if isinstance(item, dict) and isinstance(item.get("text"), str):
-                texts.append(item["text"])
-            if texts:
-              return "\n".join(texts).strip()
-          text = mcp_result.get("text")
-          return text.strip() if isinstance(text, str) else ""
+        def _build_messages(selected_messages, selected_system):
+          # Native /api/chat has no `system` field; the system prompt is
+          # the first message, ahead of the caller's messages.
+          msgs = _normalise_messages(selected_messages)
+          if selected_system:
+            msgs = [{"role": "system", "content": selected_system}] + msgs
+          return msgs
+
+        def _ollama_meta(response):
+          # /api/chat reports token counts and timings at the top level.
+          # Keep them under _meta.ollama_response, the key the retired
+          # bridge used, so _usage_from_meta and callers keep working.
+          keys = (
+            "model", "created_at", "done", "done_reason",
+            "prompt_eval_count", "eval_count", "total_duration",
+            "load_duration", "prompt_eval_duration", "eval_duration",
+          )
+          return {k: response[k] for k in keys if k in response}
 
         def _usage_from_meta(meta):
           response = meta.get("ollama_response") if isinstance(meta.get("ollama_response"), dict) else {}
@@ -116,7 +121,7 @@ workflow:
             "category": "tool_error",
             "confidence": 1.0,
             "root_cause": message,
-            "suggested_action": "Check ollama-bridge reachability, model availability, and local Ollama health.",
+            "suggested_action": "Check Ollama reachability (ollama_endpoint), model availability (ollama list), and Ollama pod health.",
             "user_message": "Ollama call failed.",
             "source": "ollama",
           }
@@ -145,13 +150,13 @@ workflow:
         # Helpers that call sibling helpers need those names published.
         globals().update({
           "json": json,
-          "time": time,
           "urllib": urllib,
           "_as_dict": _as_dict,
           "_as_list": _as_list,
           "_message_text": _message_text,
           "_normalise_messages": _normalise_messages,
-          "_extract_text": _extract_text,
+          "_build_messages": _build_messages,
+          "_ollama_meta": _ollama_meta,
           "_usage_from_meta": _usage_from_meta,
           "_error_envelope": _error_envelope,
         })
@@ -169,77 +174,80 @@ workflow:
 
         if not endpoint:
           result = _error_envelope(model_name, endpoint, "mcp/ollama requires workload.ollama_endpoint.")
+        elif endpoint.rstrip("/").endswith("/jsonrpc"):
+          # The ollama-bridge JSON-RPC service is retired. Its upstream
+          # Ollama host/port can't be derived reliably from the bridge URL,
+          # so fail with a migration message instead of guessing.
+          result = _error_envelope(
+            model_name,
+            endpoint,
+            "ollama-bridge retired; set ollama_endpoint to <ollama>/api/chat "
+            "(in-cluster default: http://ollama.noetl.svc.cluster.local:11434/api/chat).",
+          )
         else:
-          bridge_payload = {
-            "jsonrpc": "2.0",
-            "id": int(time.time() * 1000),
-            "method": "tools/call",
-            "params": {
-              "name": "chat",
-              "arguments": {
-                "model": model_name,
-                "messages": _normalise_messages(selected_messages),
-                "temperature": selected_temperature,
-              },
-            },
+          chat_payload = {
+            "model": model_name,
+            "messages": _build_messages(selected_messages, selected_system),
+            "stream": False,
+            "options": {"temperature": selected_temperature},
           }
-          if selected_system:
-            bridge_payload["params"]["arguments"]["system"] = selected_system
 
           try:
             req = urllib.request.Request(
               endpoint,
-              data=json.dumps(bridge_payload).encode("utf-8"),
+              data=json.dumps(chat_payload).encode("utf-8"),
               headers={"Content-Type": "application/json"},
               method="POST",
             )
             with urllib.request.urlopen(req, timeout=120) as resp:
               ollama_response = json.loads(resp.read().decode("utf-8"))
 
-            if isinstance(ollama_response, dict) and isinstance(ollama_response.get("error"), dict):
-              detail = json.dumps(ollama_response.get("error"), separators=(",", ":"))
-              result = _error_envelope(model_name, endpoint, "ollama-bridge returned a JSON-RPC error.", detail)
+            if not isinstance(ollama_response, dict):
+              result = _error_envelope(model_name, endpoint, "Ollama /api/chat returned a non-object response.", str(ollama_response))
+            elif ollama_response.get("error"):
+              detail = ollama_response.get("error")
+              detail = detail if isinstance(detail, str) else json.dumps(detail, separators=(",", ":"))
+              result = _error_envelope(model_name, endpoint, "Ollama /api/chat returned an error.", detail)
             else:
-              mcp_result = _as_dict(ollama_response.get("result") if isinstance(ollama_response, dict) else {})
-              text = _extract_text(mcp_result)
-              is_error = bool(mcp_result.get("isError"))
-              meta = mcp_result.get("_meta") if isinstance(mcp_result.get("_meta"), dict) else {}
-              usage = _usage_from_meta(meta)
+              message = _as_dict(ollama_response.get("message"))
+              text = message.get("content") if isinstance(message.get("content"), str) else ""
+              text = text.strip()
               meta = {
-                **meta,
+                "ollama_response": _ollama_meta(ollama_response),
                 "backend": "ollama",
                 "model": model_name,
                 "endpoint": endpoint,
-                "usage": usage,
               }
+              usage = _usage_from_meta(meta)
+              meta["usage"] = usage
               if not text:
                 text = json.dumps(
                   {
                     "category": "unknown",
                     "confidence": 0.0,
                     "root_cause": "Ollama returned no assistant text.",
-                    "suggested_action": "Inspect ollama-bridge response metadata and model logs.",
+                    "suggested_action": "Inspect the Ollama /api/chat response metadata and the ollama pod logs.",
                     "user_message": "Ollama returned an empty response.",
                     "source": "ollama",
                   },
                   separators=(",", ":"),
                 )
               result = {
-                "status": "error" if is_error else "ok",
+                "status": "ok",
                 "content": [{"type": "text", "text": text}],
-                "isError": is_error,
+                "isError": False,
                 "_meta": meta,
                 "usage": usage,
                 "usage_prompt_tokens": usage["prompt_tokens"],
                 "usage_completion_tokens": usage["completion_tokens"],
                 "usage_total_tokens": usage["total_tokens"],
                 "data": {"_meta": meta, "ollama_response": ollama_response},
-                "summary": "Ollama returned a chat completion." if not is_error else "Ollama returned an error response.",
+                "summary": "Ollama returned a chat completion.",
                 "text": text,
               }
           except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            result = _error_envelope(model_name, endpoint, f"ollama-bridge failed with HTTP {exc.code}.", body)
+            result = _error_envelope(model_name, endpoint, f"Ollama /api/chat failed with HTTP {exc.code}.", body)
           except Exception as exc:
             result = _error_envelope(model_name, endpoint, f"Ollama MCP call failed: {type(exc).__name__}: {exc}")
       args:

@@ -17,8 +17,9 @@ image:
 # NOETL_EHDB_CAPABILITIES=control_plane) and NEVER a data-plane storage handle
 # (no NOETL_EHDB_LOCAL_REFERENCE_LOG).  The boundary is enforced in
 # `templates/_ehdb.tpl` keyed on the gateway client role — it is not
-# values-configurable.  The noetl worker/system data-plane roles live in the
-# separate `automation/helm/noetl` chart.
+# values-configurable.  The noetl worker/system data-plane roles are deployed
+# by the Rust manifests under ci/manifests/noetl/ (the old Python
+# `automation/helm/noetl` chart was deleted in product-fix plan #3).
 #
 # See https://github.com/noetl/ehdb/wiki/Claude-Handoff-EHDB-NoETL-Integration
 # (Phase A).

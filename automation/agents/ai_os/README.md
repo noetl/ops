@@ -1,8 +1,12 @@
 # AI-OS lifecycle agent
 
 NoETL playbooks that deploy + manage the AI infrastructure for the
-NoETL-as-AI-OS spike — Ollama backend + ollama-bridge sidecar +
-catalog hooks.
+NoETL-as-AI-OS spike — Ollama backend + catalog hooks. Agents call
+Ollama's native `/api/chat` through the `automation/agents/mcp/ollama`
+playbook (`chat_completion`).
+
+**kubectl is the only owner of the Ollama resources** (Deployment,
+Service, PVC `ollama-data`). Nothing here uses Helm.
 
 **Disabled by default.** A noetl deployment without these playbooks
 running keeps working unchanged (the optional-dependency contract).
@@ -15,7 +19,7 @@ automation/agents/ai_os/
   README.md                  # this file
   runtime.yaml               # terminal wrapper (`ai-os deploy|undeploy|status`)
   lifecycle/
-    deploy.yaml              # bring up Ollama + bridge sidecar
+    deploy.yaml              # bring up Ollama (kubectl)
     undeploy.yaml            # tear down (preserves PVC by default)
     status.yaml              # read-only state report
 ```
@@ -34,13 +38,7 @@ $ noetl run automation/agents/ai_os/lifecycle/deploy --runtime distributed --jso
   pull_model                → ollama pull gemma2:2b (skip if present)
         │
         ▼
-  enable_bridge             → helm upgrade --set ollamaBridge.enabled=true
-        │
-        ▼
-  wait_bridge_ready         → kubectl wait for ollama-bridge pod
-        │
-        ▼
-  verify_reachability       → bridge /jsonrpc tools/list smoke
+  verify_reachability       → kubectl exec <ollama pod> -- ollama list
         │
         ▼
   end
@@ -93,18 +91,16 @@ also drop the PVC.
 
 | Path                              | Default                         | What it controls                          |
 |-----------------------------------|---------------------------------|-------------------------------------------|
-| `namespace`                       | `noetl`                         | namespace for Ollama + bridge             |
+| `namespace`                       | `noetl`                         | namespace for Ollama                      |
 | `ollama.image`                    | `ollama/ollama:latest`          | Ollama image tag                          |
 | `ollama.storage_size`             | `20Gi`                          | PVC size for the model store              |
 | `ollama.storage_class`            | `""` (cluster default)          | StorageClass for the PVC                  |
-| `ollama.service_name`             | `ollama`                        | Service name (matches bridge's URL)       |
+| `ollama.service_name`             | `ollama`                        | Service name (matches mcp/ollama default) |
 | `ollama.service_port`             | `11434`                         | Service port                              |
 | `ollama.model`                    | `gemma2:2b`                     | Model to pre-pull (empty to skip)         |
 | `ollama.cpu_request` / `_limit`   | `500m` / `2`                    | CPU resources                             |
 | `ollama.memory_request` / `_limit`| `2Gi` / `4Gi`                   | Memory resources                          |
 | `ollama.ready_timeout_seconds`    | `300`                           | wait timeout for pod readiness            |
-| `bridge.helm_release`             | `noetl`                         | Helm release name                         |
-| `bridge.helm_chart`               | `repos/ops/automation/helm/noetl`| Path to chart                            |
 | `expected_kube_context`           | `kind-noetl`                    | Local-terminal context guard              |
 
 ### `lifecycle/undeploy`
@@ -113,7 +109,6 @@ also drop the PVC.
 |-----------------------------------|-------------|--------------------------------------------------------|
 | `namespace`                       | `noetl`     |                                                        |
 | `ollama.preserve_data`            | `true`      | Set to `false` to also delete the model-store PVC      |
-| `bridge.helm_release`             | `noetl`     |                                                        |
 | `expected_kube_context`           | `kind-noetl`|                                                        |
 
 ### `lifecycle/status`
@@ -124,8 +119,7 @@ No knobs beyond `namespace` and `noetl_url`. Read-only.
 
 All three lifecycle verbs are safe to re-run:
 
-- `deploy` — `kubectl apply` reconciles, helm upgrade reuses the
-  release, `pull_model` skips if the model is already cached.
+- `deploy` — `kubectl apply` reconciles, `pull_model` skips if the model is already cached.
 - `undeploy` — uses `--ignore-not-found` everywhere; running on a
   cluster that's already torn down is a no-op.
 - `status` — pure read.
@@ -143,3 +137,29 @@ completes successfully.
 - [Spike e2e smoke runbook](../../../../ai-meta/playbooks/ai_os_spike_e2e_smoke.md)
 - [Self-troubleshoot agent](../troubleshoot/README.md)
 - [NoETL-as-AI-OS architecture spike](../../../../ai-meta/sync/issues/2026-05-03-noetl-as-ai-os-architecture-spike.md)
+
+## Migration: ollama-bridge retired (product-fix plan #3)
+
+The ollama-bridge sidecar (`ollama-bridge:8765/jsonrpc`, run by the old
+Python Helm chart `automation/helm/noetl` as `python -m
+noetl.tools.ollama_bridge`) is gone, and so is that chart. The module it
+ran no longer exists, so the bridge could not have been working.
+
+- `lifecycle/deploy` no longer has `enable_bridge`, `wait_bridge_ready`
+  or the bridge smoke, and the `bridge.*` workload keys are gone.
+- `lifecycle/undeploy` no longer runs a Helm step. `delete_ollama` and
+  `preserve_data` behave exactly as before, so the model-store PVC is
+  kept by default.
+- `automation/agents/mcp/ollama` calls
+  `http://ollama.noetl.svc.cluster.local:11434/api/chat` directly. An
+  `ollama_endpoint` ending in `/jsonrpc` fails with
+  "ollama-bridge retired; set ollama_endpoint to <ollama>/api/chat".
+- Troubleshoot and `mcp/model_backend.py` reach Ollama over the
+  playbook-as-MCP route
+  `{noetl_url}/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc`,
+  tool `chat_completion`, like the Vertex backends.
+- Travel: `ollama_bridge_url` is now `ollama_url`. The old key is still
+  honoured, but only when it is not a `/jsonrpc` URL.
+- If a cluster still has a leftover `ollama-bridge` Deployment/Service
+  from the old chart, remove it by hand:
+  `kubectl -n noetl delete deployment,service ollama-bridge --ignore-not-found`.

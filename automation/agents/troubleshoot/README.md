@@ -45,6 +45,8 @@ fetch_events ──→ extract_failure_signal ──→ ollama_triage
 | `noetl_url`            | `http://noetl-server.noetl.svc.cluster.local:8080` | NoETL API base (for fetching events)   |
 | `triage_model`         | `gemma3:4b`                                        | triage model for first-pass diagnosis  |
 | `triage_mcp_server`    | `mcp/ollama`                                       | catalog path of the triage MCP backend |
+| `triage_mcp_endpoint`  | `{noetl_url}/api/mcp/playbook/<backend>/jsonrpc`   | override the backend's MCP endpoint    |
+| `triage_mcp_tool`      | `chat_completion`                                  | MCP tool name on the backend           |
 | `confidence_threshold` | `0.7`                                              | escalate when local confidence < this  |
 | `escalate_to`          | `openai`                                           | `openai` / `claude` / `none`           |
 | `openai_credential`    | `openai_token`                                     | keychain entry for OpenAI API key      |
@@ -121,8 +123,20 @@ POST /api/mcp/playbook/automation/agents/troubleshoot/diagnose_execution/jsonrpc
 
 ## Prerequisites
 
-- Triage MCP backend registered in the catalog. Local development uses
-  the Ollama bridge sidecar at `mcp/ollama` (NoETL-as-AI-OS Gap 5 — see
-  `noetl/tools/ollama_bridge/catalog_template.yaml`)
+- Triage MCP backend registered in the catalog. The default backend is the
+  `automation/agents/mcp/ollama` playbook (`noetl catalog register --type
+  playbook repos/ops/automation/agents/mcp/ollama.yaml`). Troubleshoot reaches
+  it over the playbook-as-MCP route
+  `{noetl_url}/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc` with tool
+  `chat_completion`, the same way it reaches the Vertex backends. That
+  playbook calls Ollama's native `/api/chat`
+  (`http://ollama.noetl.svc.cluster.local:11434/api/chat` by default), so this
+  path needs the `kind: mcp` tool enabled on the worker.
+- An Ollama server in the cluster: `automation/agents/ai_os/lifecycle/deploy.yaml`
+  deploys it with kubectl.
+- The old ollama-bridge JSON-RPC sidecar (`ollama-bridge:8765/jsonrpc`, tool
+  `chat`) is retired (product-fix plan #3). If you override `triage_mcp_endpoint`, point
+  it at a playbook-as-MCP URL, not a bridge URL. The ollama playbook rejects a
+  `/jsonrpc` `ollama_endpoint` with a migration error.
 - A model pulled locally when using the Ollama backend (`ollama pull gemma3:4b`)
 - For escalation: `openai_token` in the keychain

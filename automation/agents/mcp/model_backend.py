@@ -5,7 +5,7 @@ backends:
 
 | backend       | server                  | transport                                  |
 | :--           | :--                     | :--                                        |
-| ``ollama``    | ``mcp/ollama``          | in-cluster ollama-bridge JSON-RPC          |
+| ``ollama``    | ``mcp/ollama``          | Ollama ``/api/chat`` via the NoETL MCP hop |
 | ``vertex``    | ``mcp/vertex-ai``       | Vertex AI / Gemini via the NoETL MCP hop   |
 | ``vllm``      | ``mcp/vllm``            | OpenAI-shaped vLLM server                  |
 
@@ -21,10 +21,17 @@ any call site can make it, plus a ``vllm`` backend and an environment flag.
 
 Backward compatibility is the load-bearing property: with no environment
 variable set and no explicit override, :func:`resolve_model_backend` returns
-byte-identical values to the previous inline resolver — ``mcp/ollama``,
-``gemma3:4b``, the ollama-bridge endpoint, tool ``chat``. ``test_model_backend``
-asserts that against a frozen copy of the old outputs, so "the default did not
-move" is checked rather than claimed.
+the same values as the troubleshoot playbook's inline resolver —
+``mcp/ollama``, ``gemma3:4b``, the playbook-as-MCP endpoint
+``{noetl_url}/api/mcp/playbook/automation/agents/mcp/ollama/jsonrpc``, tool
+``chat_completion``. ``test_model_backend`` asserts that against a frozen copy
+of the resolver's outputs, so "the default did not move" is checked rather
+than claimed.
+
+The Ollama default used to be the ollama-bridge JSON-RPC service (tool
+``chat``). That bridge is retired (product-fix plan #3): Ollama now goes through the
+``mcp/ollama`` playbook, which calls Ollama's native ``/api/chat``, exactly
+like the Vertex branches go through their playbooks.
 
 Precedence (highest first)
 --------------------------
@@ -44,7 +51,9 @@ from typing import Any, Dict, Mapping, Optional
 DEFAULT_BACKEND = "ollama"
 DEFAULT_SERVER = "mcp/ollama"
 DEFAULT_MODEL = "gemma3:4b"
-DEFAULT_OLLAMA_ENDPOINT = "http://ollama-bridge.noetl.svc.cluster.local:8765/jsonrpc"
+#: Ollama server used by the ``mcp/ollama`` playbook (its ``ollama_endpoint``).
+#: Callers do not hit it directly; they reach the playbook over the MCP hop.
+DEFAULT_OLLAMA_ENDPOINT = "http://ollama.noetl.svc.cluster.local:11434/api/chat"
 
 VERTEX_STUB_SERVER = "mcp/vertex-ai-stub"
 VERTEX_AI_SERVER = "mcp/vertex-ai"
@@ -76,6 +85,7 @@ SOURCE_HINTS: Dict[str, str] = {
 }
 
 _MCP_PLAYBOOK_PATHS: Dict[str, str] = {
+    DEFAULT_SERVER: "automation/agents/mcp/ollama",
     VERTEX_AI_SERVER: "automation/agents/mcp/vertex-ai",
     VERTEX_STUB_SERVER: "automation/agents/mcp/vertex-ai-stub",
     VLLM_SERVER: "automation/agents/mcp/vllm",
@@ -146,8 +156,11 @@ def resolve_model_backend(
         )
         resolved_tool = resolved_tool or "chat_completion"
     else:
-        resolved_endpoint = resolved_endpoint or DEFAULT_OLLAMA_ENDPOINT
-        resolved_tool = resolved_tool or "chat"
+        # Ollama (and any custom server) goes through the playbook-as-MCP
+        # route, same as Vertex. A custom server without an explicit endpoint
+        # falls back to the Ollama playbook, as the inline resolver always did.
+        resolved_endpoint = resolved_endpoint or _mcp_endpoint(noetl_url, DEFAULT_SERVER)
+        resolved_tool = resolved_tool or "chat_completion"
 
     return {
         "status": "ok",

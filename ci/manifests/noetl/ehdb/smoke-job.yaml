@@ -11,10 +11,10 @@
 # helper binary, contract-validation failure, disabled surface) fails the Job.
 #
 # This is a DATA-PLANE role smoke: it sets NOETL_EHDB_MODE=local_reference +
-# NOETL_EHDB_CLIENT_ROLE=worker + NOETL_EHDB_LOCAL_REFERENCE_LOG — the exact env
-# the `automation/helm/noetl` chart renders for a worker when
-# `ehdb.enabled=true`.  Gateway/API/server (control-plane) roles do NOT run this
-# helper; the chart withholds the local-reference log from them.
+# NOETL_EHDB_CLIENT_ROLE=worker + NOETL_EHDB_LOCAL_REFERENCE_LOG — the same env
+# the Rust worker manifests (ci/manifests/noetl/worker-*-deployment-prod.yaml)
+# set for a data-plane worker.  Gateway/API/server (control-plane) roles do NOT
+# run this helper and never get the local-reference log.
 #
 # Kind validation recipe (from repos/noetl or wherever the image is built):
 #
@@ -70,8 +70,8 @@ spec:
             - --log
             - /opt/noetl/data/ehdb/local-reference.jsonl
           # Worker local-reference (data-plane) env — mirrors what the
-          # automation/helm/noetl chart renders for a worker when
-          # ehdb.enabled=true.  The smoke script re-asserts these internally;
+          # Rust worker manifests (ci/manifests/noetl/worker-*-deployment-prod.yaml)
+          # set for a data-plane worker.  The smoke script re-asserts these internally;
           # they are set here so the Job pod visibly runs in worker
           # local_reference mode.
           env:

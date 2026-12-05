@@ -46,8 +46,6 @@ workload:
   expected_kube_context: "kind-noetl"
   ollama:
     model: "gemma2:2b"
-  bridge:
-    helm_release: "noetl"
 
 workflow:
   - step: dispatch_lifecycle
@@ -61,8 +59,6 @@ workflow:
         expected_kube_context: "{{ workload.expected_kube_context }}"
         ollama:
           model: "{{ workload.ollama.model }}"
-        bridge:
-          helm_release: "{{ workload.bridge.helm_release }}"
     next:
       arcs:
         - step: end
