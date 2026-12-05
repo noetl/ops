@@ -154,23 +154,33 @@ workflow:
           if isinstance(e, dict) and isinstance(e.get("path"), str):
             registered_paths.add(e["path"])
 
-        # AI-OS entries we care about
-        wanted = [
+        # Required for a working AI-OS deploy. The e2e spike fixtures
+        # (tests/spike/...) live in noetl/e2e and are not registered by
+        # lifecycle/deploy, so they are reported separately and do not
+        # flip all_present.
+        required = [
           ("automation/agents/troubleshoot/diagnose_execution", "troubleshoot agent"),
           ("automation/agents/troubleshoot/runtime", "troubleshoot runtime wrapper"),
           ("automation/agents/ai_os/lifecycle/deploy", "AI-OS deploy lifecycle"),
           ("automation/agents/ai_os/lifecycle/undeploy", "AI-OS undeploy lifecycle"),
           ("automation/agents/ai_os/lifecycle/status", "AI-OS status (this)"),
+        ]
+        optional = [
           ("tests/spike/spike_e2e_test", "spike e2e smoke test"),
           ("tests/spike/spike_failing_subflow", "spike failing subflow"),
         ]
 
         lines = ["=== Catalog entries ==="]
         all_present = True
-        for path, label in wanted:
+        for path, label in required:
           status = "present" if path in registered_paths else "MISSING"
           if path not in registered_paths:
             all_present = False
+          lines.append(f"  {status:8s} {path:65s} ({label})")
+        lines.append("")
+        lines.append("  optional e2e fixtures (not part of an AI-OS deploy):")
+        for path, label in optional:
+          status = "present" if path in registered_paths else "absent"
           lines.append(f"  {status:8s} {path:65s} ({label})")
 
         # mcp/ollama is kind=mcp, not playbook — list endpoint above
@@ -186,8 +196,10 @@ workflow:
           "summary": summary,
           "text": summary,
           "all_present": all_present,
-          "registered": [p for p, _ in wanted if p in registered_paths],
-          "missing": [p for p, _ in wanted if p not in registered_paths],
+          "registered": [p for p, _ in required if p in registered_paths],
+          "missing": [p for p, _ in required if p not in registered_paths],
+          "optional_present": [p for p, _ in optional if p in registered_paths],
+          "optional_absent": [p for p, _ in optional if p not in registered_paths],
         }
       args:
         catalog_body: "{{ catalog_status.data }}"
