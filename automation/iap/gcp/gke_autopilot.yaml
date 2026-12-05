@@ -109,7 +109,7 @@ workload:
   # Gateway EHDB addresses (gateway v3.22+ needs both at startup).  This
   # stack deploys NATS, not an EHDB writer, so there is no correct default:
   # it is UNSUPPORTED for the current gateway until an EHDB writer is added
-  # (migrate-vs-retire is an owner decision, noetl/ops#1).  The gateway chart
+  # (migrate-vs-retire is an owner decision, product-fix plan #1).  The gateway chart
   # (>= 0.2.0) refuses to render while these are empty.
   gateway_kv_addr: ""          # e.g. <ehdb-writer>:9107
   gateway_event_feed_addr: ""  # e.g. <ehdb-writer>:9105

@@ -124,7 +124,7 @@ def _gateway_env(rendered: str) -> dict[str, str] | None:
 
 
 def check_gateway_chart() -> bool:
-    """noetl/ops#1.  The gateway chart defaulted GATEWAY_AUTH_BYPASS to "true"
+    """product-fix plan #1.  The gateway chart defaulted GATEWAY_AUTH_BYPASS to "true"
     (any non-guest token becomes admin user 0) and never rendered the EHDB
     addresses gateway v3.22 needs at startup.  Pin the fixed contract:
     bypass is off by default and needs an explicit DEV ONLY acknowledgement
