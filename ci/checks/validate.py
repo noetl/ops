@@ -30,7 +30,7 @@ import os
 import subprocess
 import sys
 
-MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "retry-blocks": 100}
+MIN = {"yaml": 200, "shell": 15, "python": 15, "charts": 1, "iap-shell": 10, "iap-labels": 10, "iap-state": 6, "runbook-targets": 10, "retry-blocks": 100, "server-playbooks": 6}
 
 
 def tracked(*globs: str) -> list[str]:
@@ -354,6 +354,67 @@ def check_runbook_targets() -> bool:
     return report("runbook-targets", refs, failures)
 
 
+SERVER_PLAYBOOKS = "ci/checks/server_playbooks.txt"
+
+
+def _has_key(node, key: str) -> bool:
+    if isinstance(node, dict):
+        return key in node or any(_has_key(v, key) for v in node.values())
+    if isinstance(node, list):
+        return any(_has_key(v, key) for v in node)
+    return False
+
+
+def server_playbook_failures(path: str, doc) -> list[str]:
+    """Rules for a playbook that runs on the NoETL server: the orchestrator
+    starts at a workflow step named `start`, the worker shell tool only takes
+    `command:` (not `cmds:`), every arc must point at a step that exists, and
+    it must not declare the local executor profile."""
+    if not isinstance(doc, dict):
+        return [f"{path}: not a playbook mapping"]
+    steps = [s for s in (doc.get("workflow") or []) if isinstance(s, dict)]
+    names = {s.get("step") for s in steps}
+    failures = []
+    executor = doc.get("executor")
+    if isinstance(executor, dict) and executor.get("profile") == "local":
+        failures.append(f"{path}: declares `executor.profile: local` but is listed as server-run")
+    if "start" not in names:
+        failures.append(f"{path}: no workflow step named `start` (the server orchestrator requires it)")
+    if _has_key(doc, "cmds"):
+        failures.append(f"{path}: has a `cmds:` key; the worker shell tool only accepts `command:`")
+    for s in steps:
+        for arc in ((s.get("next") or {}).get("arcs") or []):
+            if isinstance(arc, dict) and arc.get("step") not in names:
+                failures.append(f"{path}: step {s.get('step')} -> unknown step {arc.get('step')}")
+    return failures
+
+
+def check_server_playbooks() -> bool:
+    """product-fix plan #11.  Server-run playbooks are listed in
+    ci/checks/server_playbooks.txt (whether a playbook runs on the server is a
+    deployment decision, not something the YAML says).  A listed playbook that
+    lacks a `start` step fails at submit time on the server, which is how the
+    GUI's Kubernetes agent (automation/agents/kubernetes/runtime) broke."""
+    import yaml
+    paths = []
+    for line in open(SERVER_PLAYBOOKS, encoding="utf-8"):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            paths.append(line)
+    failures = []
+    for p in paths:
+        if not os.path.exists(p):
+            failures.append(f"{p}: listed in {SERVER_PLAYBOOKS} but does not exist")
+            continue
+        try:
+            doc = yaml.safe_load(open(p, encoding="utf-8"))
+        except yaml.YAMLError as e:
+            failures.append(f"{p}: not valid YAML: {str(e).splitlines()[0]}")
+            continue
+        failures.extend(server_playbook_failures(p, doc))
+    return report("server-playbooks", len(paths), failures)
+
+
 # Tool-level `retry:` contract (product-fix plan #8).  Mirrors the noetl
 # server's registration check (catalog `tool_retry_findings`, errors only),
 # which is itself aligned key for key with the noetl-tools parser
@@ -565,6 +626,7 @@ def main() -> int:
         "iap-labels": check_iap_labels(),
         "iap-state": check_iap_state(),
         "runbook-targets": check_runbook_targets(),
+        "server-playbooks": check_server_playbooks(),
         "retry-blocks": check_retry_blocks(),
     }
     print("\n" + "─" * 60)

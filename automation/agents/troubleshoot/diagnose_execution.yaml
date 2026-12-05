@@ -109,6 +109,15 @@ keychain:
     api_key: "{{ workload.anthropic_secret_path | default('') }}"
 
 workflow:
+  - step: start
+    desc: Entry point — the server orchestrator requires a step named `start`; routes to fetch_events
+    tool:
+      kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: fetch_events
+
   # ---------------------------------------------------------------------
   # 1. Fetch the failed execution's event log
   # ---------------------------------------------------------------------

@@ -62,6 +62,12 @@ jobs:
       - name: validate
         run: python3 ci/checks/validate.py
 
+      # validate.py only runs the rules against the real (clean) playbooks, so
+      # a regression that disables a detection would still pass it.  These
+      # unit tests feed it known-bad playbooks.
+      - name: validate.py unit tests
+        run: python3 -m unittest ci/checks/test_validate.py
+
       - name: retry-blocks lint unit tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest ci/checks/test_retry_blocks.py
 
