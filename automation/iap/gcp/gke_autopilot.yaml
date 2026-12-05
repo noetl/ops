@@ -801,6 +801,9 @@ workflow:
       kind: shell
       cmds:
         - |
+          # Fail the step if helm rejects the release (e.g. empty kvAddr/eventFeedAddr);
+          # otherwise the trailing `kubectl wait ... || true` masks the error.
+          set -e
           echo "Deploying NoETL Gateway..."
           helm upgrade --install noetl-gateway ./automation/helm/gateway \
             --namespace {{ workload.gateway_namespace }} \
