@@ -18,6 +18,25 @@ metadata:
     callable through MCP rather than as a single agent flow. The
     travel agent could itself use this MCP server (agent → MCP hop)
     for its Amadeus calls — phase 2 of the flagship round.
+
+    Auth — the Amadeus client id/secret are NEVER hardcoded here.
+    They live in GCP Secret Manager (paths in workload: test and
+    production client-id / client-secret). This playbook reads them
+    at runtime with the worker pod's GKE Workload Identity, then
+    exchanges them for an OAuth2 access token, the same library-free
+    pattern as automation/agents/mcp/stripe.yaml, duffel.yaml, and
+    hotelbeds.yaml (noetl/ai-meta#137):
+      1. mint an OAuth2 access token from the GKE metadata server
+         (GET http://metadata.google.internal/.../service-accounts/default/token
+         with Metadata-Flavor: Google) — stdlib urllib, no google-auth lib,
+      2. read each secret via the Secret Manager REST API with that token,
+      3. base64-decode the payload (raw string, or JSON token/data.token),
+      4. POST client_credentials to the Amadeus token endpoint.
+
+    This REPLACES the earlier keychain wallet (kind: secrets /
+    provider: gcp plus kind: oauth2). On the current prod Rust
+    runtime the keychain.<alias>.<field> template namespace is NOT
+    populated from those entries, so the bearer rendered empty.
   agent: true
   exposes_as_mcp: true
   exposed_in_ui: false
@@ -41,35 +60,9 @@ workload:
   tool: ""                        # search_flights | search_hotels | search_locations | search_activities | get_token
   arguments: {}                   # tool-specific kwargs
 
-keychain:
-  # Mirrors the proven pattern in
-  # repos/e2e/fixtures/playbooks/api_integration/amadeus_ai_api/amadeus_ai_api.yaml.
-  # Keychain Jinja templates resolve workload fields via BARE
-  # references; `workload.X` yields empty strings at bind time and
-  # downstream HTTP steps see empty Bearer tokens. Keep the endpoint
-  # conditional simple and validate both modes before relying on a new
-  # environment switch.
-  - name: amadeus_credentials
-    kind: secrets
-    provider: gcp
-    scope: global
-    auth: "{{ gcp_auth }}"
-    map:
-      client_id: "{{ amadeus_production_key_path if amadeus_env == 'production' else amadeus_key_path }}"
-      client_secret: "{{ amadeus_production_secret_path if amadeus_env == 'production' else amadeus_secret_path }}"
 
-  - name: amadeus_token
-    kind: oauth2
-    scope: global
-    auto_renew: true
-    endpoint: "{{ 'https://api.amadeus.com' if amadeus_env == 'production' else 'https://test.api.amadeus.com' }}/v1/security/oauth2/token"
-    method: POST
-    headers:
-      Content-Type: application/x-www-form-urlencoded
-    data:
-      grant_type: client_credentials
-      client_id: "{{ keychain.amadeus_credentials.client_id }}"
-      client_secret: "{{ keychain.amadeus_credentials.client_secret }}"
+# No keychain wallet. Secrets and the OAuth token are resolved in
+# resolve_amadeus_auth below (Workload-Identity GSM read + token POST).
 
 workflow:
   # ---------------------------------------------------------------------
@@ -77,9 +70,156 @@ workflow:
   # tools/call branches by tool name.
   # ---------------------------------------------------------------------
   - step: start
-    desc: Entry point — the Rust runtime requires a step named `start`; routes to dispatch
+    desc: Entry point — the Rust runtime requires a step named `start`; routes to auth
     tool:
       kind: noop
+    next:
+      spec: { mode: exclusive }
+      arcs:
+        - step: resolve_amadeus_auth
+
+  - step: resolve_amadeus_auth
+    desc: Read Amadeus client id/secret from GSM via Workload Identity and mint an OAuth2 token
+    tool:
+      kind: python
+      input:
+        amadeus_env: "{{ workload.amadeus_env | default('test') }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
+      code: |
+        import base64
+        import json
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
+        )
+
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        env = _text(amadeus_env, "test").lower()
+        if env == "production":
+            key_path = _text(amadeus_production_key_path)
+            secret_path = _text(amadeus_production_secret_path)
+            api_base = "https://api.amadeus.com"
+        else:
+            env = "test"
+            key_path = _text(amadeus_key_path)
+            secret_path = _text(amadeus_secret_path)
+            api_base = "https://test.api.amadeus.com"
+        client_id = _access_secret(key_path)
+        client_secret = _access_secret(secret_path)
+        body = urllib.parse.urlencode({
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{api_base}/v1/security/oauth2/token",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+        access_token = _text((token_payload or {}).get("access_token"))
+        if not access_token:
+            raise RuntimeError("Amadeus token endpoint returned no access_token")
+        result = {
+            "ok": True,
+            "amadeus_env": env,
+            "api_base": api_base,
+            "access_token": access_token,
+            "token_present": True,
+            "summary": f"amadeus token bound ({env})",
+        }
     next:
       spec: { mode: exclusive }
       arcs:
@@ -223,7 +363,7 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        access_token: "{{ resolve_amadeus_auth.access_token }}"
         origin: "{{ workload.arguments.origin | default('') }}"
         destination: "{{ workload.arguments.destination | default('') }}"
         departure_date: "{{ workload.arguments.departureDate | default('') }}"
@@ -299,7 +439,7 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        access_token: "{{ resolve_amadeus_auth.access_token }}"
         keyword: "{{ workload.arguments.keyword | default('') }}"
         sub_type: "{{ workload.arguments.subType | default('AIRPORT,CITY') }}"
       code: |
@@ -363,7 +503,7 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        access_token: "{{ resolve_amadeus_auth.access_token }}"
         city_code: "{{ workload.arguments.cityCode | default('') }}"
       code: |
         import json
@@ -425,7 +565,7 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        access_token: "{{ resolve_amadeus_auth.access_token }}"
         latitude: "{{ workload.arguments.latitude | default('') }}"
         longitude: "{{ workload.arguments.longitude | default('') }}"
         radius: "{{ workload.arguments.radius | default(5) }}"
@@ -492,7 +632,7 @@ workflow:
       kind: python
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
-        token_present: "{{ keychain.amadeus_token.access_token is defined and keychain.amadeus_token.access_token != '' }}"
+        token_present: "{{ resolve_amadeus_auth.token_present | default(false) }}"
       code: |
         ok = bool(token_present)
         result = {
