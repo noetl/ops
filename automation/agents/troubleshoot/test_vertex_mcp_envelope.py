@@ -305,9 +305,12 @@ class RenderedArgumentsPassTheMcpSchema(unittest.TestCase):
         self.assertIn("must be of type", _check_arguments({"properties": {"model": {"type": "string"}}}, {"model": None}))
 
     def test_playbooks_treat_null_as_use_the_default(self):
-        vertex = (ROOT / "mcp" / "vertex-ai.yaml").read_text()
-        self.assertIn('vertex_project or os.environ.get("GOOGLE_CLOUD_PROJECT"', vertex)
-        self.assertIn("model or vertex_model", vertex)
+        r = _run_backend(VERTEX, "vertex_generate_content", model=None, vertex_project=None)
+        self.assertEqual(r["_meta"]["error"], "missing_vertex_project")
+        self.assertEqual(r["_meta"]["model"], "gemini-3.8-flash")
+        r = _run_backend(STUB, "canned_chat_completion", model=None)
+        self.assertEqual(r["status"], "ok")
+        self.assertEqual(r["_meta"]["model"], "gemini-2.0-flash")
 
     def test_parser_reports_the_model_the_backend_actually_used(self):
         payload = {
@@ -319,6 +322,72 @@ class RenderedArgumentsPassTheMcpSchema(unittest.TestCase):
         r = _run_parser(_mcp_result(payload))
         self.assertEqual(r["model"], "gemini-3.8-flash")
         self.assertEqual(r["_meta"]["ollama_response"]["model"], "gemini-3.8-flash")
+
+
+def _run_backend(path, step_name, **args):
+    """Run a backend playbook's inline python step with the given tool
+    arguments (other workload values at their defaults), no network: every
+    case here stops before the Vertex call (bad type or missing project)."""
+    import os
+    doc = _doc(path)
+    ns = dict(doc["workload"])
+    ns.update(args)
+    saved = os.environ.pop("GOOGLE_CLOUD_PROJECT", None)
+    try:
+        exec(_step(doc, step_name)["tool"]["code"], ns)
+    finally:
+        if saved is not None:
+            os.environ["GOOGLE_CLOUD_PROJECT"] = saved
+    return ns["result"]
+
+
+BAD_VALUES = ({"a": 1}, ["gemini-2.5-pro"], True, 42, 1.5)
+
+
+class NullableArgumentsAreTypeCheckedInThePlaybook(unittest.TestCase):
+    """The server (v4.1.3) does not type-check a list-valued schema `type`,
+    so the playbooks reject anything that is not a string or null."""
+
+    def _assert_rejected(self, r, field, backend):
+        self.assertEqual(r["status"], "error")
+        self.assertTrue(r["isError"])
+        self.assertEqual(r["_meta"]["error"], "invalid_argument_type")
+        diag = r["data"]["diagnosis"]
+        self.assertEqual(diag["category"], "bad_request")
+        self.assertIn(f"{field} must be a string or null", diag["root_cause"])
+        self.assertTrue(diag["root_cause"].startswith(backend))
+
+    def test_vertex_rejects_non_string_model_and_project(self):
+        for field in ("model", "vertex_project"):
+            for bad in BAD_VALUES:
+                other = {"vertex_project": "proj-a"} if field == "model" else {}
+                r = _run_backend(VERTEX, "vertex_generate_content", **{field: bad}, **other)
+                self._assert_rejected(r, field, "mcp/vertex-ai")
+                # never echoes the arbitrary value back
+                self.assertNotIn(repr(bad), json.dumps(r["data"]["diagnosis"]), (field, bad))
+
+    def test_vertex_reports_both_bad_fields(self):
+        r = _run_backend(VERTEX, "vertex_generate_content", model=7, vertex_project=[])
+        self.assertIn("model, vertex_project must be", r["data"]["diagnosis"]["root_cause"])
+
+    def test_vertex_accepts_null_empty_and_string(self):
+        for model in (None, "", "gemini-2.5-pro"):
+            for project in (None, ""):
+                r = _run_backend(VERTEX, "vertex_generate_content", model=model, vertex_project=project)
+                # passed the type check and stopped at the missing-project diagnosis
+                self.assertEqual(r["_meta"]["error"], "missing_vertex_project", (model, project))
+                self.assertEqual(r["_meta"]["model"], model or "gemini-3.8-flash")
+
+    def test_stub_rejects_non_string_model(self):
+        for bad in BAD_VALUES:
+            r = _run_backend(STUB, "canned_chat_completion", model=bad)
+            self._assert_rejected(r, "model", "mcp/vertex-ai-stub")
+
+    def test_stub_accepts_null_empty_and_string(self):
+        for model in (None, "", "gemini-2.5-pro"):
+            r = _run_backend(STUB, "canned_chat_completion", model=model)
+            self.assertEqual(r["status"], "ok", model)
+            self.assertEqual(r["_meta"]["model"], model or "gemini-2.0-flash")
 
 
 if __name__ == "__main__":
