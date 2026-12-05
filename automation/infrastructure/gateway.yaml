@@ -21,7 +21,17 @@ workload:
   gateway_service_type: "NodePort"
   gateway_node_port: 30090
   noetl_base_url: "http://noetl.noetl.svc.cluster.local:8082"
+  # DEV ONLY (local kind): with bypass on, any non-guest bearer token is
+  # admin user 0.  The gateway chart (>= 0.2.0) only renders bypass "true"
+  # with allowInsecureAuthBypass=true, which deploy-image passes below.
+  # The kind NodePort is bound to 0.0.0.0 on the host: do not run this on a
+  # machine reachable from an untrusted network.
   auth_bypass: "true"
+  allow_insecure_auth_bypass: "true"
+  # EHDB addresses (gateway v3.22+): the in-cluster cmdbus writer, same as
+  # ci/manifests/gateway/deployment.yaml.
+  kv_addr: "noetl-cmdbus-writer-0.noetl.svc.cluster.local:9107"
+  event_feed_addr: "noetl-cmdbus-writer-0.noetl.svc.cluster.local:9105"
 
 workflow:
   - step: run
@@ -43,6 +53,9 @@ workflow:
           GATEWAY_NODE_PORT="{{ workload.gateway_node_port }}"
           NOETL_BASE_URL="{{ workload.noetl_base_url }}"
           AUTH_BYPASS="{{ workload.auth_bypass }}"
+          ALLOW_INSECURE_AUTH_BYPASS="{{ workload.allow_insecure_auth_bypass }}"
+          KV_ADDR="{{ workload.kv_addr }}"
+          EVENT_FEED_ADDR="{{ workload.event_feed_addr }}"
 
           ensure_gateway_repo() {
             if [ ! -d "$GATEWAY_REPO" ]; then
@@ -114,7 +127,10 @@ workflow:
               --set image.pullPolicy="$IMAGE_PULL_POLICY" \
               --set service.type="$GATEWAY_SERVICE_TYPE" \
               --set env.noetlBaseUrl="$NOETL_BASE_URL" \
-              --set env.authBypass="$AUTH_BYPASS" \
+              --set-string env.authBypass="$AUTH_BYPASS" \
+              --set allowInsecureAuthBypass="$ALLOW_INSECURE_AUTH_BYPASS" \
+              --set-string env.kvAddr="$KV_ADDR" \
+              --set-string env.eventFeedAddr="$EVENT_FEED_ADDR" \
               $NODE_PORT_ARG
 
             kubectl -n "$GATEWAY_NAMESPACE" rollout status deployment/gateway --timeout=180s

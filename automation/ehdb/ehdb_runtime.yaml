@@ -365,6 +365,9 @@ workflow:
             echo "         'noetl-gateway'."
           else
             GW_C="$(resolve_container "$GWNS" "$GWD" "{{ workload.gateway_container }}")" || exit 1
+            # Kept for gateways installed before gateway chart 0.2.0 (or from
+            # raw manifests).  New chart installs already carry these via the
+            # required env.kvAddr / env.eventFeedAddr values (noetl/ops#1).
             gw_patch="$(render_patch "$GW_C" \
               "NOETL_KV_ADDR=${SHARD0}:9107" \
               "NOETL_EVENT_FEED_ADDR=${SHARD0}:9105")"

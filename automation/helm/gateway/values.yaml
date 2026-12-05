@@ -28,6 +28,14 @@ ehdb:
     gateway:
       enabled: true
 
+# DEV ONLY.  Acknowledgement required to render env.authBypass="true".
+# With bypass on, any non-guest bearer token becomes user 0 with admin
+# rights (GraphQL, proxy, MCP, agents).  The render fails if bypass is on
+# without this flag, whatever the Service type (a kind NodePort is bound to
+# 0.0.0.0 on the host, so it is exposed too).  Never set this outside a
+# local dev cluster.
+allowInsecureAuthBypass: false
+
 service:
   type: LoadBalancer
   port: 8090
@@ -51,26 +59,22 @@ env:
   noetlBaseUrl: "http://noetl.noetl.svc.cluster.local:8082"
   rustLog: "info,gateway=debug"
   corsAllowedOrigins: "http://localhost:8080,http://localhost:8090,http://localhost:3000,http://localhost:5173,http://127.0.0.1:5173,https://mestumre.dev,https://travel.mestumre.dev,https://gateway.mestumre.dev,https://team4.mestumre.dev,https://console.noetl.ai"
-  # NATS subject prefix the gateway's playbook_state listener
-  # subscribes to (``{prefix}>``).  Must match the noetl event publisher's
-  # ``NOETL_EVENT_NATS_SUBJECT_PREFIX`` (``noetl.events`` by default),
-  # plus a trailing dot.  The publisher emits subjects of the form
-  # ``noetl.events.{tenant}.{org}.{exec_id}.{shard}`` — see
-  # ``noetl/core/messaging/nats_client.py::subject_for_event``.
-  #
-  # The legacy ``"playbooks.executions."`` prefix did not match any
-  # subject the noetl publisher emits — the gateway silently received
-  # zero ``playbook.completed`` messages and the travel SPA hung at
-  # ``Muno is planning…`` indefinitely (see
-  # gateway PR #12 + ai-meta handoff
-  # 2026-05-27-itinerary-planner-spa-hang).  Gateway image must be
-  # rebuilt with PR #12 alongside this value flip so the corrected
-  # subject tail is parsed into the execution id correctly.
-  natsUpdatesSubjectPrefix: "noetl.events."
   authPlaybookTimeoutSecs: "12"
   publicUrl: ""
-  # Set to "true" to bypass auth validation (for testing only)
-  authBypass: "true"
+  # GATEWAY_AUTH_BYPASS.  Always rendered as "true" or "false".  "true" is
+  # DEV ONLY: any non-guest bearer token is accepted as user 0 with admin
+  # rights.  The chart refuses to render "true" unless the top-level
+  # `allowInsecureAuthBypass: true` acknowledgement is also set.
+  authBypass: "false"
+
+  # EHDB addresses the gateway (v3.22+) needs at startup: the KV store and
+  # the event feed of the EHDB writer (the cmdbus writer in-cluster, e.g.
+  # noetl-cmdbus-writer-0.noetl.svc.cluster.local:9107 / :9105).  There is
+  # no safe default: a wrong address only logs and /health stays "ok", so
+  # the pod would be Ready with every live-update (SSE) route broken.  The
+  # chart refuses to render until both are set.
+  kvAddr: ""
+  eventFeedAddr: ""
 
   # Auth0 application metadata.  These values are surfaced verbatim
   # by the gateway's ``GET /api/runtime/contract`` endpoint under an

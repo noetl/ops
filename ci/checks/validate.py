@@ -91,11 +91,100 @@ def check_charts() -> bool:
         return False
     failures = []
     for c in charts:
-        r = subprocess.run(["helm", "lint", c], capture_output=True, text=True)
+        # A chart with `required` values ships ci/lint-values.yaml (the helm
+        # chart-testing convention) so lint can render it.
+        lint_values = os.path.join(c, "ci", "lint-values.yaml")
+        extra = ["-f", lint_values] if os.path.exists(lint_values) else []
+        r = subprocess.run(["helm", "lint", c, *extra], capture_output=True, text=True)
         if r.returncode != 0:
             first = next((ln for ln in r.stdout.splitlines() if "[ERROR]" in ln), "lint failed")
             failures.append(f"{c}: {first.strip()}")
     return report("charts", len(charts), failures)
+
+
+GATEWAY_CHART = "automation/helm/gateway"
+_KV = "kv.example.invalid:9107"
+_FEED = "feed.example.invalid:9105"
+
+
+def _render_gateway(*sets: str) -> subprocess.CompletedProcess:
+    args = ["helm", "template", "t", GATEWAY_CHART]
+    for s in sets:
+        args += ["--set-string" if s.startswith("str:") else "--set", s.removeprefix("str:")]
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def _gateway_env(rendered: str) -> dict[str, str] | None:
+    import yaml
+    for d in yaml.safe_load_all(rendered):
+        if isinstance(d, dict) and d.get("kind") == "Deployment":
+            c = d["spec"]["template"]["spec"]["containers"][0]
+            return {e["name"]: e.get("value") for e in c.get("env") or []}
+    return None
+
+
+def check_gateway_chart() -> bool:
+    """noetl/ops#1.  The gateway chart defaulted GATEWAY_AUTH_BYPASS to "true"
+    (any non-guest token becomes admin user 0) and never rendered the EHDB
+    addresses gateway v3.22 needs at startup.  Pin the fixed contract:
+    bypass is off by default and needs an explicit DEV ONLY acknowledgement
+    whatever the Service type, both EHDB addresses are required, and the
+    retired NATS env is gone."""
+    if subprocess.run(["which", "helm"], capture_output=True).returncode != 0:
+        print("── gateway-chart: helm not on PATH; cannot validate")
+        return False
+    addrs = (f"str:env.kvAddr={_KV}", f"str:env.eventFeedAddr={_FEED}")
+    ack_err = "allowInsecureAuthBypass"
+    cases: list[tuple[str, tuple[str, ...], dict[str, str] | None, str | None]] = [
+        # (name, --set args, expected env subset, expected failure substring)
+        ("default render", addrs,
+         {"GATEWAY_AUTH_BYPASS": "false", "NOETL_KV_ADDR": _KV, "NOETL_EVENT_FEED_ADDR": _FEED}, None),
+        ("bypass without ack fails", (*addrs, "env.authBypass=true"), None, ack_err),
+        ("bypass string without ack fails", (*addrs, "str:env.authBypass=true"), None, ack_err),
+        ("bypass '1' without ack fails", (*addrs, "str:env.authBypass=1"), None, ack_err),
+        ("bypass without ack fails on NodePort",
+         (*addrs, "env.authBypass=true", "service.type=NodePort", "service.nodePort=30090"), None, ack_err),
+        ("bypass without ack fails on ClusterIP",
+         (*addrs, "env.authBypass=true", "service.type=ClusterIP"), None, ack_err),
+        ("bypass with ack renders true",
+         (*addrs, "str:env.authBypass=true", "allowInsecureAuthBypass=true"), {"GATEWAY_AUTH_BYPASS": "true"}, None),
+        ("explicit false renders false", (*addrs, "env.authBypass=false"), {"GATEWAY_AUTH_BYPASS": "false"}, None),
+        ("missing kvAddr fails", (addrs[1],), None, "env.kvAddr is required"),
+        ("missing eventFeedAddr fails", (addrs[0],), None, "env.eventFeedAddr is required"),
+        ("empty kvAddr fails", ("str:env.kvAddr=", addrs[1]), None, "env.kvAddr is required"),
+        # Fixtures mirroring the in-repo callers' value sets.
+        ("caller: kind dev (automation/infrastructure/gateway.yaml)",
+         (*addrs, "str:env.authBypass=true", "allowInsecureAuthBypass=true",
+          "service.type=NodePort", "service.nodePort=30090"), {"GATEWAY_AUTH_BYPASS": "true"}, None),
+        ("caller: IAP GKE with defaults (no EHDB writer) refuses to render",
+         ("str:env.authBypass=false", "str:env.kvAddr=", "str:env.eventFeedAddr=",
+          "service.type=LoadBalancer", "ingress.enabled=true"), None, "is required"),
+        ("caller: IAP GKE with addresses", (*addrs, "str:env.authBypass=false",
+          "service.type=ClusterIP", "ingress.enabled=true"), {"GATEWAY_AUTH_BYPASS": "false"}, None),
+    ]
+    failures = []
+    for name, sets, want_env, want_err in cases:
+        r = _render_gateway(*sets)
+        if want_err is not None:
+            if r.returncode == 0:
+                failures.append(f"{name}: rendered, expected failure containing {want_err!r}")
+            elif want_err not in r.stderr:
+                failures.append(f"{name}: failed with {r.stderr.strip()[:200]!r}, expected {want_err!r}")
+            continue
+        if r.returncode != 0:
+            failures.append(f"{name}: render failed: {r.stderr.strip()[:200]}")
+            continue
+        env = _gateway_env(r.stdout)
+        if env is None:
+            failures.append(f"{name}: no Deployment in render")
+            continue
+        for k, v in (want_env or {}).items():
+            if env.get(k) != v:
+                failures.append(f"{name}: {k}={env.get(k)!r}, expected {v!r}")
+        nats = sorted(k for k in env if k.startswith("NATS_"))
+        if nats:
+            failures.append(f"{name}: retired NATS env still rendered: {', '.join(nats)}")
+    return report("gateway-chart", len(cases), failures)
 
 
 def check_shell() -> bool:
@@ -269,6 +358,7 @@ def main() -> int:
     results = {
         "yaml": check_yaml(),
         "charts": check_charts(),
+        "gateway-chart": check_gateway_chart(),
         "shell": check_shell(),
         "python": check_python(),
         "iap-shell": check_iap_shell(),
