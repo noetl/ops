@@ -32,10 +32,12 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
     """Verbatim copy of the resolver that ships inline in
     ``automation/agents/troubleshoot/diagnose_execution.yaml``
     (step ``resolve_triage_backend``). Kept as a frozen oracle; do not
-    "improve" it. Updated once, deliberately, for product-fix plan #3: the
+    "improve" it. Updated deliberately, twice: for product-fix plan #3 the
     retired ollama-bridge JSON-RPC URL became Ollama's native ``/api/chat``
     (called directly, transport ``ollama_chat``), and a custom server with an
-    explicit endpoint is called over MCP with tool ``chat_completion``."""
+    explicit endpoint is called over MCP with tool ``chat_completion``; the
+    Vertex URLs and tool names then moved to the current POST /api/mcp
+    contract (the old /api/mcp/playbook/{path}/jsonrpc route is gone)."""
     DEFAULT_SERVER_ = "mcp/ollama"
     DEFAULT_MODEL_ = "gemma3:4b"
     DEFAULT_OLLAMA_ENDPOINT_ = "http://ollama.noetl.svc.cluster.local:11434/api/chat"
@@ -50,11 +52,11 @@ def legacy_resolve(triage_mcp_server, triage_model, triage_mcp_endpoint, triage_
     endpoint = _s(triage_mcp_endpoint)
     tool = _s(triage_mcp_tool)
     if server == VERTEX_STUB_SERVER_:
-        endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp/playbook/automation/agents/mcp/vertex-ai-stub/jsonrpc")
-        tool = tool or "chat_completion"
+        endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp")
+        tool = tool or "vertex_ai_stub_chat_completion"
     elif server == VERTEX_AI_SERVER_:
-        endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp/playbook/automation/agents/mcp/vertex-ai/jsonrpc")
-        tool = tool or "chat_completion"
+        endpoint = endpoint or (_s(noetl_url).rstrip("/") + "/api/mcp")
+        tool = tool or "vertex_ai_chat_completion"
     elif server == DEFAULT_SERVER_ or not endpoint:
         endpoint = endpoint or DEFAULT_OLLAMA_ENDPOINT_
         tool = tool or "chat"
@@ -94,7 +96,7 @@ class DefaultIsUnchanged(unittest.TestCase):
         servers = [None, "", "mcp/ollama", "mcp/vertex-ai", "mcp/vertex-ai-stub", "mcp/custom"]
         models = [None, "", "gemma3:4b", "gemini-2.5-flash"]
         endpoints = [None, "", "http://override/x"]
-        tools = [None, "", "chat", "chat_completion"]
+        tools = [None, "", "chat", "chat_completion", "vertex_ai_chat_completion"]
         checked = 0
         for s in servers:
             for m in models:
@@ -146,8 +148,8 @@ class FlagSelectsBackend(unittest.TestCase):
         got = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "vertex"})
         self.assertEqual(got["server"], "mcp/vertex-ai")
         self.assertEqual(got["source_hint"], "vertex-ai")
-        self.assertEqual(got["tool"], "chat_completion")
-        self.assertTrue(got["endpoint"].endswith("/automation/agents/mcp/vertex-ai/jsonrpc"))
+        self.assertEqual(got["tool"], "vertex_ai_chat_completion")
+        self.assertTrue(got["endpoint"].endswith("/api/mcp"))
 
     def test_vllm(self):
         got = resolve_model_backend(env={"NOETL_SLM_BACKEND": "vllm"})
@@ -158,6 +160,8 @@ class FlagSelectsBackend(unittest.TestCase):
     def test_vertex_stub(self):
         got = resolve_model_backend(noetl_url=NOETL_URL, env={"NOETL_SLM_BACKEND": "vertex-stub"})
         self.assertEqual(got["source_hint"], "vertex-stub")
+        self.assertEqual(got["tool"], "vertex_ai_stub_chat_completion")
+        self.assertTrue(got["endpoint"].endswith("/api/mcp"))
 
     def test_every_backend_name_resolves_and_is_distinguishable(self):
         hints = set()

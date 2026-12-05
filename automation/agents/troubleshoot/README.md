@@ -115,11 +115,14 @@ troubleshoot diagnose <execution_id>
 Or programmatically as `tool: agent framework=noetl entrypoint:
 automation/agents/troubleshoot/runtime` from any peer playbook.
 
-Or as an MCP tool from Cursor / Claude Desktop — point them at:
-
-```
-POST /api/mcp/playbook/automation/agents/troubleshoot/diagnose_execution/jsonrpc
-```
+The usual way to run it is still the runtime agent or
+`noetl execute playbook automation/agents/troubleshoot/diagnose_execution`.
+Playbook-as-MCP is `POST /api/mcp` (JSON-RPC 2.0, one body), mounted only
+when the server has `NOETL_MCP_SERVER=true`, and only for playbooks that
+opt in with `metadata.expose.mcp`. The Vertex triage backends
+(`vertex-ai`, `vertex-ai-stub`) do that; this diagnose playbook does not,
+so Cursor / Claude Desktop should not be pointed at a `/api/mcp/playbook/...`
+URL — that route was removed.
 
 ## Prerequisites
 

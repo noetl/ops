@@ -84,11 +84,16 @@ SOURCE_HINTS: Dict[str, str] = {
     VLLM_SERVER: "vllm",
 }
 
-_MCP_PLAYBOOK_PATHS: Dict[str, str] = {
-    VERTEX_AI_SERVER: "automation/agents/mcp/vertex-ai",
-    VERTEX_STUB_SERVER: "automation/agents/mcp/vertex-ai-stub",
-    VLLM_SERVER: "automation/agents/mcp/vllm",
+# Distinct MCP tool names: both Vertex playbooks are named chat_completion,
+# and POST /api/mcp drops duplicate tool names.
+_MCP_TOOL_NAMES: Dict[str, str] = {
+    VERTEX_AI_SERVER: "vertex_ai_chat_completion",
+    VERTEX_STUB_SERVER: "vertex_ai_stub_chat_completion",
 }
+
+def _mcp_endpoint(noetl_url: str, server: str) -> str:
+    """The current playbook-as-MCP endpoint (the old /api/mcp/playbook/{path}/jsonrpc route is gone)."""
+    return _s(noetl_url).rstrip("/") + "/api/mcp"
 
 
 class UnknownBackendError(ValueError):
@@ -102,11 +107,6 @@ class UnknownBackendError(ValueError):
 
 def _s(value: Any) -> str:
     return str(value).strip() if value is not None else ""
-
-
-def _mcp_endpoint(noetl_url: str, server: str) -> str:
-    path = _MCP_PLAYBOOK_PATHS[server]
-    return _s(noetl_url).rstrip("/") + f"/api/mcp/playbook/{path}/jsonrpc"
 
 
 def resolve_model_backend(
@@ -148,7 +148,7 @@ def resolve_model_backend(
         if not resolved_endpoint:
             override = _s(env.get(ENV_VERTEX_ENDPOINT)) if resolved_server == VERTEX_AI_SERVER else ""
             resolved_endpoint = override or _mcp_endpoint(noetl_url, resolved_server)
-        resolved_tool = resolved_tool or "chat_completion"
+        resolved_tool = resolved_tool or _MCP_TOOL_NAMES[resolved_server]
         transport = "mcp"
     elif resolved_server == VLLM_SERVER:
         resolved_endpoint = (

@@ -16,7 +16,23 @@ metadata:
     server. GOOGLE_OAUTH_ACCESS_TOKEN and GOOGLE_APPLICATION_CREDENTIALS
     are supported as local/operator fallbacks.
   agent: true
-  exposes_as_mcp: true
+  expose:
+    mcp:
+      tool: vertex_ai_chat_completion
+      description: Vertex AI / Gemini chat_completion backend for production triage.
+      input_schema:
+        type: object
+        properties:
+          model: { type: string }
+          messages: { type: array }
+          system: { type: string }
+          temperature: { type: number }
+          vertex_project: { type: string }
+          vertex_region: { type: string }
+          vertex_model: { type: string }
+          vertex_credential: { type: string }
+      timeout: 120
+      result_step: vertex_generate_content
   exposed_in_ui: false
   tags:
     - mcp
@@ -261,7 +277,7 @@ workflow:
           "_extract_text": _extract_text,
         })
 
-        project = str(vertex_project or "").strip()
+        project = str(vertex_project or os.environ.get("GOOGLE_CLOUD_PROJECT", "") or "").strip()
         region = str(vertex_region or "us-central1").strip()
         model_name = str(model or vertex_model or "gemini-2.5-flash").strip()
         service_account = str(vertex_credential or "").strip()
@@ -271,7 +287,7 @@ workflow:
             "category": "bad_request",
             "confidence": 1.0,
             "root_cause": "mcp/vertex-ai requires workload.vertex_project.",
-            "suggested_action": "Pass vertex_project in the MCP tool arguments or deployment workload.",
+            "suggested_action": "Pass vertex_project in the MCP tool arguments or deployment workload, or set GOOGLE_CLOUD_PROJECT on the worker.",
             "user_message": "Vertex AI project is missing.",
             "source": "vertex-ai",
           }

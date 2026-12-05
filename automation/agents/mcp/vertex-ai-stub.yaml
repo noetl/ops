@@ -13,7 +13,19 @@ metadata:
     endpoint and returns canned chat_completion responses without
     calling any Google Cloud API.
   agent: true
-  exposes_as_mcp: true
+  expose:
+    mcp:
+      tool: vertex_ai_stub_chat_completion
+      description: Local stub of the Vertex AI chat_completion backend for validation.
+      input_schema:
+        type: object
+        properties:
+          model: { type: string }
+          messages: { type: array }
+          system: { type: string }
+          temperature: { type: number }
+      timeout: 120
+      result_step: canned_chat_completion
   exposed_in_ui: false
   tags:
     - mcp
@@ -29,8 +41,10 @@ workload:
   temperature: 0.1
 
 workflow:
+  # The runtime requires a step named `start` (same as mcp/vertex-ai); the
+  # server orchestrator looks it up by name.
   - step: start
-    desc: Entry point — the server orchestrator requires a step named `start`; routes to canned_chat_completion
+    desc: Entry point; routes to canned_chat_completion
     tool:
       kind: noop
     next:
