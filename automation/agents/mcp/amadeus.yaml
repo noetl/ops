@@ -18,6 +18,32 @@ metadata:
     callable through MCP rather than as a single agent flow. The
     travel agent could itself use this MCP server (agent → MCP hop)
     for its Amadeus calls — phase 2 of the flagship round.
+
+    Auth — the Amadeus client id/secret are NEVER hardcoded here.
+    They live in GCP Secret Manager (paths in workload: test and
+    production client-id / client-secret). This playbook reads them
+    at runtime with the worker pod's GKE Workload Identity, then
+    exchanges them for an OAuth2 access token, the same library-free
+    pattern as automation/agents/mcp/stripe.yaml, duffel.yaml, and
+    hotelbeds.yaml (noetl/ai-meta#137):
+      1. mint an OAuth2 access token from the GKE metadata server
+         (GET http://metadata.google.internal/.../service-accounts/default/token
+         with Metadata-Flavor: Google) — stdlib urllib, no google-auth lib,
+      2. read each secret via the Secret Manager REST API with that token,
+      3. base64-decode the payload (raw string, or JSON token/data.token),
+      4. POST client_credentials to the Amadeus token endpoint.
+    Steps 1-4 run INSIDE each bearer-needing tool step (search_flights,
+    search_locations, search_hotels, search_activities, get_token), in the
+    same Python snippet that makes the Amadeus call: step results are
+    credential-scrubbed before downstream steps, so neither the secrets
+    nor the bearer token ever pass through a step result. dispatch runs
+    first and tools/list, unknown_method and unknown_tool never touch GSM
+    or the Amadeus token endpoint.
+
+    This REPLACES the earlier keychain wallet (kind: secrets /
+    provider: gcp plus kind: oauth2). On the current prod Rust
+    runtime the keychain.<alias>.<field> template namespace is NOT
+    populated from those entries, so the bearer rendered empty.
   agent: true
   exposes_as_mcp: true
   exposed_in_ui: false
@@ -41,35 +67,9 @@ workload:
   tool: ""                        # search_flights | search_hotels | search_locations | search_activities | get_token
   arguments: {}                   # tool-specific kwargs
 
-keychain:
-  # Mirrors the proven pattern in
-  # repos/e2e/fixtures/playbooks/api_integration/amadeus_ai_api/amadeus_ai_api.yaml.
-  # Keychain Jinja templates resolve workload fields via BARE
-  # references; `workload.X` yields empty strings at bind time and
-  # downstream HTTP steps see empty Bearer tokens. Keep the endpoint
-  # conditional simple and validate both modes before relying on a new
-  # environment switch.
-  - name: amadeus_credentials
-    kind: secrets
-    provider: gcp
-    scope: global
-    auth: "{{ gcp_auth }}"
-    map:
-      client_id: "{{ amadeus_production_key_path if amadeus_env == 'production' else amadeus_key_path }}"
-      client_secret: "{{ amadeus_production_secret_path if amadeus_env == 'production' else amadeus_secret_path }}"
 
-  - name: amadeus_token
-    kind: oauth2
-    scope: global
-    auto_renew: true
-    endpoint: "{{ 'https://api.amadeus.com' if amadeus_env == 'production' else 'https://test.api.amadeus.com' }}/v1/security/oauth2/token"
-    method: POST
-    headers:
-      Content-Type: application/x-www-form-urlencoded
-    data:
-      grant_type: client_credentials
-      client_id: "{{ keychain.amadeus_credentials.client_id }}"
-      client_secret: "{{ keychain.amadeus_credentials.client_secret }}"
+# No keychain wallet. Each bearer-needing tool step resolves the secrets
+# and the OAuth token itself (Workload-Identity GSM read + token POST).
 
 workflow:
   # ---------------------------------------------------------------------
@@ -223,67 +223,232 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
         origin: "{{ workload.arguments.origin | default('') }}"
         destination: "{{ workload.arguments.destination | default('') }}"
         departure_date: "{{ workload.arguments.departureDate | default('') }}"
       code: |
+        import base64
         import json
-        import urllib.request
         import urllib.error
+        import urllib.parse
+        import urllib.request
 
-        base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
-        url = f"{base_url}/v2/shopping/flight-offers"
-        payload = {
-            "currencyCode": "USD",
-            "originDestinations": [{
-                "id": "1",
-                "originLocationCode": origin,
-                "destinationLocationCode": destination,
-                "departureDateTimeRange": {"date": departure_date},
-            }],
-            "travelers": [{"id": "1", "travelerType": "ADULT"}],
-            "sources": ["GDS"],
-            "searchCriteria": {"maxFlightOffers": 10},
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
-            method="POST",
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
         )
-        body = None
-        ok = False
-        status_code = 0
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body_text = resp.read().decode("utf-8")
-                try: body = json.loads(body_text)
-                except Exception: body = {"raw": body_text[:2000]}
-                ok, status_code = True, resp.status
-        except urllib.error.HTTPError as e:
-            try: err_text = e.read().decode("utf-8", errors="replace")
-            except Exception: err_text = ""
-            try: body = json.loads(err_text)
-            except Exception: body = {"raw": err_text[:2000]}
-            status_code = e.code
-        except urllib.error.URLError as e:
-            body = {"error": str(getattr(e, "reason", e))}
-        except Exception as e:
-            body = {"error": f"{type(e).__name__}: {e}"}
 
-        offers = body.get("data") if (ok and isinstance(body, dict)) else []
-        if not isinstance(offers, list):
-            offers = []
-        result = {
-            # Keep the NoETL step green even when the upstream call fails;
-            # MCP clients read `isError` plus data.error for the upstream status.
-            "status": "ok",
-            "content": [{"type": "text", "text": json.dumps({"offers_total": len(offers), "offers": offers[:10], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
-            "isError": not ok,
-            "_meta": {"backend": "amadeus", "tool": "search_flights", "amadeus_env": amadeus_env, "offers_total": len(offers), "status_code": status_code},
-            "data": {"amadeus_env": amadeus_env, "offers": offers, "offers_total": len(offers), "status_code": status_code, "ok": ok, "error": None if ok else body},
-        }
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        def _amx_bearer(amadeus_env, key_path, secret_path, production_key_path, production_secret_path):
+            # Resolve the Amadeus client id/secret from GSM (Workload Identity) and
+            # exchange them for a bearer token. Called and consumed inside the same
+            # step as the provider call: the secret and the token live only in local
+            # variables here, never in a step result (step results are scrubbed
+            # before downstream steps, which would turn them into [REDACTED]).
+            env = _text(amadeus_env, "test").lower()
+            if env == "production":
+                kp, sp = _text(production_key_path), _text(production_secret_path)
+                api_base = "https://api.amadeus.com"
+            else:
+                kp, sp = _text(key_path), _text(secret_path)
+                api_base = "https://test.api.amadeus.com"
+            client_id = _access_secret(kp)
+            client_secret = _access_secret(sp)
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{api_base}/v1/security/oauth2/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+            bearer = _text((token_payload or {}).get("access_token"))
+            if not bearer:
+                raise RuntimeError("Amadeus token endpoint returned no access_token")
+            return bearer
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "METADATA_TOKEN_URL": METADATA_TOKEN_URL,
+            "_text": _text,
+            "_metadata_token": _metadata_token,
+            "_extract_secret_value": _extract_secret_value,
+            "_access_secret": _access_secret,
+            "_amx_bearer": _amx_bearer,
+        })
+
+        amadeus_auth_error = None
+        try:
+            access_token = _amx_bearer(
+                amadeus_env, amadeus_key_path, amadeus_secret_path,
+                amadeus_production_key_path, amadeus_production_secret_path,
+            )
+        except Exception as exc:
+            access_token = ""
+            amadeus_auth_error = f"{type(exc).__name__}: {exc}"
+        if amadeus_auth_error is None:
+            import json
+            import urllib.request
+            import urllib.error
+
+            base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
+            url = f"{base_url}/v2/shopping/flight-offers"
+            payload = {
+                "currencyCode": "USD",
+                "originDestinations": [{
+                    "id": "1",
+                    "originLocationCode": origin,
+                    "destinationLocationCode": destination,
+                    "departureDateTimeRange": {"date": departure_date},
+                }],
+                "travelers": [{"id": "1", "travelerType": "ADULT"}],
+                "sources": ["GDS"],
+                "searchCriteria": {"maxFlightOffers": 10},
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            body = None
+            ok = False
+            status_code = 0
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body_text = resp.read().decode("utf-8")
+                    try: body = json.loads(body_text)
+                    except Exception: body = {"raw": body_text[:2000]}
+                    ok, status_code = True, resp.status
+            except urllib.error.HTTPError as e:
+                try: err_text = e.read().decode("utf-8", errors="replace")
+                except Exception: err_text = ""
+                try: body = json.loads(err_text)
+                except Exception: body = {"raw": err_text[:2000]}
+                status_code = e.code
+            except urllib.error.URLError as e:
+                body = {"error": str(getattr(e, "reason", e))}
+            except Exception as e:
+                body = {"error": f"{type(e).__name__}: {e}"}
+
+            offers = body.get("data") if (ok and isinstance(body, dict)) else []
+            if not isinstance(offers, list):
+                offers = []
+            result = {
+                # Keep the NoETL step green even when the upstream call fails;
+                # MCP clients read `isError` plus data.error for the upstream status.
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"offers_total": len(offers), "offers": offers[:10], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
+                "isError": not ok,
+                "_meta": {"backend": "amadeus", "tool": "search_flights", "amadeus_env": amadeus_env, "offers_total": len(offers), "status_code": status_code},
+                "data": {"amadeus_env": amadeus_env, "offers": offers, "offers_total": len(offers), "status_code": status_code, "ok": ok, "error": None if ok else body},
+            }
+        else:
+            result = {
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"error": "Amadeus credential unavailable", "detail": amadeus_auth_error}, separators=(",", ":"))}],
+                "isError": True,
+                "_meta": {"backend": "amadeus", "tool": "search_flights", "amadeus_env": amadeus_env, "error_code": "credential_unavailable"},
+                "data": {"amadeus_env": amadeus_env, "ok": False, "error": {"code": "credential_unavailable", "message": amadeus_auth_error}},
+            }
+        access_token = None
+
     next:
       spec: { mode: exclusive }
       arcs:
@@ -299,55 +464,220 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
         keyword: "{{ workload.arguments.keyword | default('') }}"
         sub_type: "{{ workload.arguments.subType | default('AIRPORT,CITY') }}"
       code: |
+        import base64
         import json
+        import urllib.error
         import urllib.parse
         import urllib.request
-        import urllib.error
 
-        params = {"keyword": keyword, "subType": sub_type}
-        base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
-        url = f"{base_url}/v1/reference-data/locations?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {access_token}"},
-            method="GET",
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
         )
-        body = None
-        ok = False
-        status_code = 0
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body_text = resp.read().decode("utf-8")
-                try: body = json.loads(body_text)
-                except Exception: body = {"raw": body_text[:2000]}
-                ok, status_code = True, resp.status
-        except urllib.error.HTTPError as e:
-            try: err_text = e.read().decode("utf-8", errors="replace")
-            except Exception: err_text = ""
-            try: body = json.loads(err_text)
-            except Exception: body = {"raw": err_text[:2000]}
-            status_code = e.code
-        except urllib.error.URLError as e:
-            body = {"error": str(getattr(e, "reason", e))}
-        except Exception as e:
-            body = {"error": f"{type(e).__name__}: {e}"}
 
-        items = body.get("data") if (ok and isinstance(body, dict)) else []
-        if not isinstance(items, list):
-            items = []
-        result = {
-            # Keep the NoETL step green even when the upstream call fails;
-            # MCP clients read `isError` plus data.error for the upstream status.
-            "status": "ok",
-            "content": [{"type": "text", "text": json.dumps({"items_total": len(items), "items": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
-            "isError": not ok,
-            "_meta": {"backend": "amadeus", "tool": "search_locations", "amadeus_env": amadeus_env, "items_total": len(items), "status_code": status_code},
-            "data": {"amadeus_env": amadeus_env, "items": items, "items_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
-        }
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        def _amx_bearer(amadeus_env, key_path, secret_path, production_key_path, production_secret_path):
+            # Resolve the Amadeus client id/secret from GSM (Workload Identity) and
+            # exchange them for a bearer token. Called and consumed inside the same
+            # step as the provider call: the secret and the token live only in local
+            # variables here, never in a step result (step results are scrubbed
+            # before downstream steps, which would turn them into [REDACTED]).
+            env = _text(amadeus_env, "test").lower()
+            if env == "production":
+                kp, sp = _text(production_key_path), _text(production_secret_path)
+                api_base = "https://api.amadeus.com"
+            else:
+                kp, sp = _text(key_path), _text(secret_path)
+                api_base = "https://test.api.amadeus.com"
+            client_id = _access_secret(kp)
+            client_secret = _access_secret(sp)
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{api_base}/v1/security/oauth2/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+            bearer = _text((token_payload or {}).get("access_token"))
+            if not bearer:
+                raise RuntimeError("Amadeus token endpoint returned no access_token")
+            return bearer
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "METADATA_TOKEN_URL": METADATA_TOKEN_URL,
+            "_text": _text,
+            "_metadata_token": _metadata_token,
+            "_extract_secret_value": _extract_secret_value,
+            "_access_secret": _access_secret,
+            "_amx_bearer": _amx_bearer,
+        })
+
+        amadeus_auth_error = None
+        try:
+            access_token = _amx_bearer(
+                amadeus_env, amadeus_key_path, amadeus_secret_path,
+                amadeus_production_key_path, amadeus_production_secret_path,
+            )
+        except Exception as exc:
+            access_token = ""
+            amadeus_auth_error = f"{type(exc).__name__}: {exc}"
+        if amadeus_auth_error is None:
+            import json
+            import urllib.parse
+            import urllib.request
+            import urllib.error
+
+            params = {"keyword": keyword, "subType": sub_type}
+            base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
+            url = f"{base_url}/v1/reference-data/locations?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                method="GET",
+            )
+            body = None
+            ok = False
+            status_code = 0
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body_text = resp.read().decode("utf-8")
+                    try: body = json.loads(body_text)
+                    except Exception: body = {"raw": body_text[:2000]}
+                    ok, status_code = True, resp.status
+            except urllib.error.HTTPError as e:
+                try: err_text = e.read().decode("utf-8", errors="replace")
+                except Exception: err_text = ""
+                try: body = json.loads(err_text)
+                except Exception: body = {"raw": err_text[:2000]}
+                status_code = e.code
+            except urllib.error.URLError as e:
+                body = {"error": str(getattr(e, "reason", e))}
+            except Exception as e:
+                body = {"error": f"{type(e).__name__}: {e}"}
+
+            items = body.get("data") if (ok and isinstance(body, dict)) else []
+            if not isinstance(items, list):
+                items = []
+            result = {
+                # Keep the NoETL step green even when the upstream call fails;
+                # MCP clients read `isError` plus data.error for the upstream status.
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"items_total": len(items), "items": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
+                "isError": not ok,
+                "_meta": {"backend": "amadeus", "tool": "search_locations", "amadeus_env": amadeus_env, "items_total": len(items), "status_code": status_code},
+                "data": {"amadeus_env": amadeus_env, "items": items, "items_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
+            }
+        else:
+            result = {
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"error": "Amadeus credential unavailable", "detail": amadeus_auth_error}, separators=(",", ":"))}],
+                "isError": True,
+                "_meta": {"backend": "amadeus", "tool": "search_locations", "amadeus_env": amadeus_env, "error_code": "credential_unavailable"},
+                "data": {"amadeus_env": amadeus_env, "ok": False, "error": {"code": "credential_unavailable", "message": amadeus_auth_error}},
+            }
+        access_token = None
+
     next:
       spec: { mode: exclusive }
       arcs:
@@ -363,53 +693,218 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
         city_code: "{{ workload.arguments.cityCode | default('') }}"
       code: |
+        import base64
         import json
+        import urllib.error
         import urllib.parse
         import urllib.request
-        import urllib.error
 
-        base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
-        url = f"{base_url}/v1/reference-data/locations/hotels/by-city?" + urllib.parse.urlencode({"cityCode": city_code})
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {access_token}"},
-            method="GET",
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
         )
-        body = None
-        ok = False
-        status_code = 0
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body_text = resp.read().decode("utf-8")
-                try: body = json.loads(body_text)
-                except Exception: body = {"raw": body_text[:2000]}
-                ok, status_code = True, resp.status
-        except urllib.error.HTTPError as e:
-            try: err_text = e.read().decode("utf-8", errors="replace")
-            except Exception: err_text = ""
-            try: body = json.loads(err_text)
-            except Exception: body = {"raw": err_text[:2000]}
-            status_code = e.code
-        except urllib.error.URLError as e:
-            body = {"error": str(getattr(e, "reason", e))}
-        except Exception as e:
-            body = {"error": f"{type(e).__name__}: {e}"}
 
-        items = body.get("data") if (ok and isinstance(body, dict)) else []
-        if not isinstance(items, list):
-            items = []
-        result = {
-            # Keep the NoETL step green even when the upstream call fails;
-            # MCP clients read `isError` plus data.error for the upstream status.
-            "status": "ok",
-            "content": [{"type": "text", "text": json.dumps({"hotels_total": len(items), "hotels": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
-            "isError": not ok,
-            "_meta": {"backend": "amadeus", "tool": "search_hotels", "amadeus_env": amadeus_env, "hotels_total": len(items), "status_code": status_code},
-            "data": {"amadeus_env": amadeus_env, "hotels": items, "hotels_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
-        }
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        def _amx_bearer(amadeus_env, key_path, secret_path, production_key_path, production_secret_path):
+            # Resolve the Amadeus client id/secret from GSM (Workload Identity) and
+            # exchange them for a bearer token. Called and consumed inside the same
+            # step as the provider call: the secret and the token live only in local
+            # variables here, never in a step result (step results are scrubbed
+            # before downstream steps, which would turn them into [REDACTED]).
+            env = _text(amadeus_env, "test").lower()
+            if env == "production":
+                kp, sp = _text(production_key_path), _text(production_secret_path)
+                api_base = "https://api.amadeus.com"
+            else:
+                kp, sp = _text(key_path), _text(secret_path)
+                api_base = "https://test.api.amadeus.com"
+            client_id = _access_secret(kp)
+            client_secret = _access_secret(sp)
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{api_base}/v1/security/oauth2/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+            bearer = _text((token_payload or {}).get("access_token"))
+            if not bearer:
+                raise RuntimeError("Amadeus token endpoint returned no access_token")
+            return bearer
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "METADATA_TOKEN_URL": METADATA_TOKEN_URL,
+            "_text": _text,
+            "_metadata_token": _metadata_token,
+            "_extract_secret_value": _extract_secret_value,
+            "_access_secret": _access_secret,
+            "_amx_bearer": _amx_bearer,
+        })
+
+        amadeus_auth_error = None
+        try:
+            access_token = _amx_bearer(
+                amadeus_env, amadeus_key_path, amadeus_secret_path,
+                amadeus_production_key_path, amadeus_production_secret_path,
+            )
+        except Exception as exc:
+            access_token = ""
+            amadeus_auth_error = f"{type(exc).__name__}: {exc}"
+        if amadeus_auth_error is None:
+            import json
+            import urllib.parse
+            import urllib.request
+            import urllib.error
+
+            base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
+            url = f"{base_url}/v1/reference-data/locations/hotels/by-city?" + urllib.parse.urlencode({"cityCode": city_code})
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                method="GET",
+            )
+            body = None
+            ok = False
+            status_code = 0
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body_text = resp.read().decode("utf-8")
+                    try: body = json.loads(body_text)
+                    except Exception: body = {"raw": body_text[:2000]}
+                    ok, status_code = True, resp.status
+            except urllib.error.HTTPError as e:
+                try: err_text = e.read().decode("utf-8", errors="replace")
+                except Exception: err_text = ""
+                try: body = json.loads(err_text)
+                except Exception: body = {"raw": err_text[:2000]}
+                status_code = e.code
+            except urllib.error.URLError as e:
+                body = {"error": str(getattr(e, "reason", e))}
+            except Exception as e:
+                body = {"error": f"{type(e).__name__}: {e}"}
+
+            items = body.get("data") if (ok and isinstance(body, dict)) else []
+            if not isinstance(items, list):
+                items = []
+            result = {
+                # Keep the NoETL step green even when the upstream call fails;
+                # MCP clients read `isError` plus data.error for the upstream status.
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"hotels_total": len(items), "hotels": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
+                "isError": not ok,
+                "_meta": {"backend": "amadeus", "tool": "search_hotels", "amadeus_env": amadeus_env, "hotels_total": len(items), "status_code": status_code},
+                "data": {"amadeus_env": amadeus_env, "hotels": items, "hotels_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
+            }
+        else:
+            result = {
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"error": "Amadeus credential unavailable", "detail": amadeus_auth_error}, separators=(",", ":"))}],
+                "isError": True,
+                "_meta": {"backend": "amadeus", "tool": "search_hotels", "amadeus_env": amadeus_env, "error_code": "credential_unavailable"},
+                "data": {"amadeus_env": amadeus_env, "ok": False, "error": {"code": "credential_unavailable", "message": amadeus_auth_error}},
+            }
+        access_token = None
+
     next:
       spec: { mode: exclusive }
       arcs:
@@ -425,59 +920,224 @@ workflow:
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
         amadeus_base_url: "{{ 'https://api.amadeus.com' if workload.amadeus_env == 'production' else 'https://test.api.amadeus.com' }}"
-        access_token: "{{ keychain.amadeus_token.access_token }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
         latitude: "{{ workload.arguments.latitude | default('') }}"
         longitude: "{{ workload.arguments.longitude | default('') }}"
         radius: "{{ workload.arguments.radius | default(5) }}"
       code: |
+        import base64
         import json
+        import urllib.error
         import urllib.parse
         import urllib.request
-        import urllib.error
 
-        base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
-        url = f"{base_url}/v1/shopping/activities?" + urllib.parse.urlencode({
-            "latitude": latitude,
-            "longitude": longitude,
-            "radius": radius,
-        })
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {access_token}"},
-            method="GET",
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
         )
-        body = None
-        ok = False
-        status_code = 0
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                body_text = resp.read().decode("utf-8")
-                try: body = json.loads(body_text)
-                except Exception: body = {"raw": body_text[:2000]}
-                ok, status_code = True, resp.status
-        except urllib.error.HTTPError as e:
-            try: err_text = e.read().decode("utf-8", errors="replace")
-            except Exception: err_text = ""
-            try: body = json.loads(err_text)
-            except Exception: body = {"raw": err_text[:2000]}
-            status_code = e.code
-        except urllib.error.URLError as e:
-            body = {"error": str(getattr(e, "reason", e))}
-        except Exception as e:
-            body = {"error": f"{type(e).__name__}: {e}"}
 
-        items = body.get("data") if (ok and isinstance(body, dict)) else []
-        if not isinstance(items, list):
-            items = []
-        result = {
-            # Keep the NoETL step green even when the upstream call fails;
-            # MCP clients read `isError` plus data.error for the upstream status.
-            "status": "ok",
-            "content": [{"type": "text", "text": json.dumps({"activities_total": len(items), "activities": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
-            "isError": not ok,
-            "_meta": {"backend": "amadeus", "tool": "search_activities", "amadeus_env": amadeus_env, "activities_total": len(items), "status_code": status_code},
-            "data": {"amadeus_env": amadeus_env, "activities": items, "activities_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
-        }
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        def _amx_bearer(amadeus_env, key_path, secret_path, production_key_path, production_secret_path):
+            # Resolve the Amadeus client id/secret from GSM (Workload Identity) and
+            # exchange them for a bearer token. Called and consumed inside the same
+            # step as the provider call: the secret and the token live only in local
+            # variables here, never in a step result (step results are scrubbed
+            # before downstream steps, which would turn them into [REDACTED]).
+            env = _text(amadeus_env, "test").lower()
+            if env == "production":
+                kp, sp = _text(production_key_path), _text(production_secret_path)
+                api_base = "https://api.amadeus.com"
+            else:
+                kp, sp = _text(key_path), _text(secret_path)
+                api_base = "https://test.api.amadeus.com"
+            client_id = _access_secret(kp)
+            client_secret = _access_secret(sp)
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{api_base}/v1/security/oauth2/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+            bearer = _text((token_payload or {}).get("access_token"))
+            if not bearer:
+                raise RuntimeError("Amadeus token endpoint returned no access_token")
+            return bearer
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "METADATA_TOKEN_URL": METADATA_TOKEN_URL,
+            "_text": _text,
+            "_metadata_token": _metadata_token,
+            "_extract_secret_value": _extract_secret_value,
+            "_access_secret": _access_secret,
+            "_amx_bearer": _amx_bearer,
+        })
+
+        amadeus_auth_error = None
+        try:
+            access_token = _amx_bearer(
+                amadeus_env, amadeus_key_path, amadeus_secret_path,
+                amadeus_production_key_path, amadeus_production_secret_path,
+            )
+        except Exception as exc:
+            access_token = ""
+            amadeus_auth_error = f"{type(exc).__name__}: {exc}"
+        if amadeus_auth_error is None:
+            import json
+            import urllib.parse
+            import urllib.request
+            import urllib.error
+
+            base_url = str(amadeus_base_url or "https://test.api.amadeus.com").rstrip("/")
+            url = f"{base_url}/v1/shopping/activities?" + urllib.parse.urlencode({
+                "latitude": latitude,
+                "longitude": longitude,
+                "radius": radius,
+            })
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                method="GET",
+            )
+            body = None
+            ok = False
+            status_code = 0
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    body_text = resp.read().decode("utf-8")
+                    try: body = json.loads(body_text)
+                    except Exception: body = {"raw": body_text[:2000]}
+                    ok, status_code = True, resp.status
+            except urllib.error.HTTPError as e:
+                try: err_text = e.read().decode("utf-8", errors="replace")
+                except Exception: err_text = ""
+                try: body = json.loads(err_text)
+                except Exception: body = {"raw": err_text[:2000]}
+                status_code = e.code
+            except urllib.error.URLError as e:
+                body = {"error": str(getattr(e, "reason", e))}
+            except Exception as e:
+                body = {"error": f"{type(e).__name__}: {e}"}
+
+            items = body.get("data") if (ok and isinstance(body, dict)) else []
+            if not isinstance(items, list):
+                items = []
+            result = {
+                # Keep the NoETL step green even when the upstream call fails;
+                # MCP clients read `isError` plus data.error for the upstream status.
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"activities_total": len(items), "activities": items[:25], "status_code": status_code, "error": None if ok else body}, separators=(",", ":"))}],
+                "isError": not ok,
+                "_meta": {"backend": "amadeus", "tool": "search_activities", "amadeus_env": amadeus_env, "activities_total": len(items), "status_code": status_code},
+                "data": {"amadeus_env": amadeus_env, "activities": items, "activities_total": len(items), "status_code": status_code, "ok": ok, "error": None if ok else body},
+            }
+        else:
+            result = {
+                "status": "ok",
+                "content": [{"type": "text", "text": json.dumps({"error": "Amadeus credential unavailable", "detail": amadeus_auth_error}, separators=(",", ":"))}],
+                "isError": True,
+                "_meta": {"backend": "amadeus", "tool": "search_activities", "amadeus_env": amadeus_env, "error_code": "credential_unavailable"},
+                "data": {"amadeus_env": amadeus_env, "ok": False, "error": {"code": "credential_unavailable", "message": amadeus_auth_error}},
+            }
+        access_token = None
+
     next:
       spec: { mode: exclusive }
       arcs:
@@ -492,16 +1152,172 @@ workflow:
       kind: python
       input:
         amadeus_env: "{{ workload.amadeus_env | default('test') }}"
-        token_present: "{{ keychain.amadeus_token.access_token is defined and keychain.amadeus_token.access_token != '' }}"
+        amadeus_key_path: "{{ workload.amadeus_key_path }}"
+        amadeus_secret_path: "{{ workload.amadeus_secret_path }}"
+        amadeus_production_key_path: "{{ workload.amadeus_production_key_path }}"
+        amadeus_production_secret_path: "{{ workload.amadeus_production_secret_path }}"
       code: |
-        ok = bool(token_present)
+        import base64
+        import json
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        METADATA_TOKEN_URL = (
+            "http://metadata.google.internal/computeMetadata/v1/"
+            "instance/service-accounts/default/token"
+        )
+
+        def _text(value, default=""):
+            value = default if value is None else value
+            return str(value).strip()
+
+        def _metadata_token():
+            # Mint an OAuth2 access token from the GKE metadata server using the
+            # worker pod's Workload Identity. No google-auth library: this is the
+            # same endpoint google.auth.default() reads under the hood on GKE
+            # (noetl/ai-meta#137; same pattern as stripe.yaml / duffel.yaml).
+            req = urllib.request.Request(
+                METADATA_TOKEN_URL,
+                headers={"Metadata-Flavor": "Google"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"metadata token mint failed HTTP {exc.code}: Workload Identity is not bound to a GCP "
+                    "service account with Secret Manager access for this worker pod"
+                )
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    f"metadata server unreachable ({getattr(exc, 'reason', exc)}): the worker pod has no GKE "
+                    "Workload Identity metadata endpoint (expected off-cluster, e.g. kind)"
+                )
+            token = payload.get("access_token") if isinstance(payload, dict) else None
+            if not token:
+                raise RuntimeError("metadata token endpoint returned no access_token")
+            return token
+
+        def _extract_secret_value(raw):
+            # Bare string, {"token": ...} / {"client_id": ...}, or {"data": {...}}.
+            # Never logged.
+            s = "" if raw is None else str(raw).strip()
+            if not s.startswith("{"):
+                return s
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return s
+            if not isinstance(obj, dict):
+                return s
+            data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+            for key in ("token", "client_id", "client_secret", "api_key", "value"):
+                if data.get(key):
+                    return str(data[key]).strip()
+                if obj.get(key):
+                    return str(obj[key]).strip()
+            return ""
+
+        def _access_secret(resource):
+            name = _text(resource)
+            if not name:
+                raise RuntimeError("secret resource path is empty")
+            if not name.endswith(":access"):
+                name = name + ":access"
+            token = _metadata_token()
+            req = urllib.request.Request(
+                f"https://secretmanager.googleapis.com/v1/{name}",
+                headers={"Authorization": f"Bearer {token}"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    f"secret manager access HTTP {exc.code} for '{name}': the worker GSA lacks "
+                    "secretmanager.secretAccessor on this secret, or the secret is not loaded yet"
+                )
+            encoded = ((payload.get("payload") or {}).get("data") or "").strip()
+            if not encoded:
+                raise RuntimeError(f"secret '{name}' has no payload data")
+            raw = base64.b64decode(encoded).decode("utf-8").strip()
+            value = _extract_secret_value(raw)
+            if not value:
+                raise RuntimeError(f"secret '{name}' payload did not contain a usable value")
+            return value
+
+        def _amx_bearer(amadeus_env, key_path, secret_path, production_key_path, production_secret_path):
+            # Resolve the Amadeus client id/secret from GSM (Workload Identity) and
+            # exchange them for a bearer token. Called and consumed inside the same
+            # step as the provider call: the secret and the token live only in local
+            # variables here, never in a step result (step results are scrubbed
+            # before downstream steps, which would turn them into [REDACTED]).
+            env = _text(amadeus_env, "test").lower()
+            if env == "production":
+                kp, sp = _text(production_key_path), _text(production_secret_path)
+                api_base = "https://api.amadeus.com"
+            else:
+                kp, sp = _text(key_path), _text(secret_path)
+                api_base = "https://test.api.amadeus.com"
+            client_id = _access_secret(kp)
+            client_secret = _access_secret(sp)
+            body = urllib.parse.urlencode({
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{api_base}/v1/security/oauth2/token",
+                data=body,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    token_payload = json.loads(resp.read().decode("utf-8") or "{}")
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(f"Amadeus token endpoint HTTP {exc.code}")
+            bearer = _text((token_payload or {}).get("access_token"))
+            if not bearer:
+                raise RuntimeError("Amadeus token endpoint returned no access_token")
+            return bearer
+
+        # NoETL executes snippets with separate globals/locals maps. Helpers that call
+        # sibling helpers (and the modules they use) need those names published.
+        globals().update({
+            "base64": base64,
+            "json": json,
+            "urllib": urllib,
+            "METADATA_TOKEN_URL": METADATA_TOKEN_URL,
+            "_text": _text,
+            "_metadata_token": _metadata_token,
+            "_extract_secret_value": _extract_secret_value,
+            "_access_secret": _access_secret,
+            "_amx_bearer": _amx_bearer,
+        })
+
+        amadeus_auth_error = None
+        try:
+            access_token = _amx_bearer(
+                amadeus_env, amadeus_key_path, amadeus_secret_path,
+                amadeus_production_key_path, amadeus_production_secret_path,
+            )
+        except Exception as exc:
+            access_token = ""
+            amadeus_auth_error = f"{type(exc).__name__}: {exc}"
+        ok = amadeus_auth_error is None
+        access_token = None
         result = {
             "status": "ok" if ok else "error",
             "content": [{"type": "text", "text": "Amadeus OAuth bind " + ("OK" if ok else "FAILED")}],
             "isError": not ok,
             "_meta": {"backend": "amadeus", "tool": "get_token", "amadeus_env": amadeus_env, "token_bound": ok},
-            "data": {"amadeus_env": amadeus_env, "token_bound": ok},
+            "data": {"amadeus_env": amadeus_env, "token_bound": ok, "error": amadeus_auth_error},
         }
+
     next:
       spec: { mode: exclusive }
       arcs:
