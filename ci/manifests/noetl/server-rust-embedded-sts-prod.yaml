@@ -424,9 +424,9 @@ spec:
         # 04:08Z. OFF = REMOVE this entry (never `value: ''` — see ledger v3.164.0).
         - name: NOETL_EVENT_PUBLISH_BATCH
           value: 'true'
-        # v3.165.5 (rolled 2026-12-01T00:46:24Z / 2026-11-30 16:46:24 PT: noetl/server#608, noetl/ehdb#444; revision noetl-server-rust-embedded-867764468b).
-        # Rollback: v3.165.2 sha256:3d5e6959967453f60f38071630f2c4dc2b8ac6577bb662589cca08f55e89cd58.
-        image: us-central1-docker.pkg.dev/shastaratech-noetl-prod/noetl/server-rust@sha256:63d85999ca430e1345eb8a91dc77ed85f30e93d45c037205b66b941fe4a63136
+        # v4.9.0 (noetl/server added5b8; image-only roll from v3.165.5, env unchanged; preflight GO-WITH-PREREQS, see ledger row).
+        # Rollback: v3.165.5 sha256:63d85999ca430e1345eb8a91dc77ed85f30e93d45c037205b66b941fe4a63136 (revision noetl-server-rust-embedded-867764468b); no DB/PVC restore needed.
+        image: us-central1-docker.pkg.dev/shastaratech-noetl-prod/noetl/server-rust@sha256:099fd7dce5ee6f170e22bfc39f5d41dbcfc8a252c83f86876ca0dbd3d4f38ad2
         imagePullPolicy: IfNotPresent
         livenessProbe:
           failureThreshold: 6
