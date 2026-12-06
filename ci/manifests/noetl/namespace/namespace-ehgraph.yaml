@@ -1,0 +1,41 @@
+# Namespace for the ehgraph workload (STS, PVCs, Services, restore Jobs).
+#
+# Managed separately from the ehgraph-ops worker pool on purpose (Codex P1
+# on noetl/ops#416). Retiring the pool with
+#   kubectl delete -f ci/manifests/noetl/serviceaccount-worker-ehgraph-ops.yaml
+#   kubectl delete -f ci/manifests/noetl/worker-ehgraph-ops-deployment-prod.yaml
+# must not delete this namespace: that would cascade to the StatefulSets and
+# PVCs and destroy the data the pool's Role is deliberately not allowed to
+# PVC-delete.
+#
+# Apply (before the Role, which is namespaced to ehgraph):
+#   kubectl apply -f ci/manifests/noetl/namespace/namespace-ehgraph.yaml
+# The directory apply (`kubectl apply -f ci/manifests/noetl/namespace/`) used
+# by automation/setup/bootstrap.yaml and by automation/development/noetl.yaml
+# will also create it, alongside `noetl`. That includes dev/kind clusters,
+# where the namespace is created empty and harmless.
+#
+# Pod Security: the ehgraph-ops Role can create StatefulSets and Jobs here,
+# which means it can create arbitrary pods. Pod Security admission is enforced
+# at `baseline` so those pods cannot be privileged or use hostPath, hostPID,
+# hostNetwork, hostIPC, or added capabilities (node-escape paths). warn/audit
+# use the same level so a rejected spec shows up clearly. Baseline does NOT
+# stop a pod from mounting namespace Secrets or running as another
+# ServiceAccount in `ehgraph`; see the Role header in
+# ci/manifests/noetl/serviceaccount-worker-ehgraph-ops.yaml.
+#
+# Do not delete this file, and do not `kubectl delete -f` this directory, as
+# part of tearing the worker pool down.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ehgraph
+  labels:
+    name: ehgraph
+    app: ehgraph
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: baseline
+    pod-security.kubernetes.io/warn-version: latest
+    pod-security.kubernetes.io/audit: baseline
+    pod-security.kubernetes.io/audit-version: latest
