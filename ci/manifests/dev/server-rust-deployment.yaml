@@ -178,8 +178,9 @@ spec:
             # Explicit shadow (the server default). Staged plan noetl/noetl#84 F1 /
             # noetl/server#649: switching to enforce needs the owner's direct OK
             # after the shadow counters
-            # noetl_internal_auth_total{group=~"credentials|keychain",outcome!="valid",mode="shadow"}
-            # read zero.
+            # noetl_internal_auth_total{group=~"credentials|keychain|internal",outcome!="valid",mode="shadow"}
+            # read zero for ALL three gated groups (auth_gate GROUPS:
+            # credentials, keychain, internal); the mode is global.
             - name: NOETL_INTERNAL_AUTH_MODE
               value: "shadow"
             # Encryption key for credential store (same key the
