@@ -75,6 +75,13 @@ spec:
               value: noetl.commands.subscription.>
             - name: NOETL_SERVER_URL
               value: http://noetl.noetl.svc.cluster.local:8082
+            # Internal-API bearer token — same K8s Secret the system pool and
+            # server read (noetl/noetl#84 F1 step 2). Referenced, never resolved.
+            - name: NOETL_INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: noetl-internal-api-token
+                  key: token
             - name: WORKER_HEARTBEAT_INTERVAL
               value: "15"
             - name: WORKER_MAX_CONCURRENT
