@@ -156,11 +156,6 @@ spec:
         # the GC gate is silently starved. Same Secret the system pool already mounts
         # (referenced, never resolved). Inert on its own: the gate stays off until
         # NOETL_RESULT_TIER_GC_SINK_GATE is set on the server (not set live).
-        - name: NOETL_INTERNAL_API_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: noetl-internal-api-token
-              key: token
         # image: DECLARED BY THE DEPLOY, NOT HERE — noetl/ai-meta#323.
         # Prod is rolled by digest (`kubectl set image`), and nothing wrote that
         # digest back here, so every pin in this directory was BEHIND live: a
