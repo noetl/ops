@@ -159,3 +159,114 @@ tests:
             exp_annotations:
               displayName: "NoETL EHDB: the mirror is re-delivering events in bulk"
 
+  # 10. ⭐ TIER ROUTING (noetl/ops#424 item 1). The projection comparator writes
+  #     the same counter with `tier="projection"`. A sustained PROJECTION climb
+  #     (kind=applied_count, the Dec 7 / Dec 8 episodes) must NOT fire the
+  #     event-log page. Without the `tier="eventlog"` filter this case fails.
+  - interval: 30s
+    name: projection applied_count divergence does not fire the event-log alert
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbTierDiverged
+        exp_alerts: []
+
+  # 11. The positive control for case 10: the SAME kind as case 10
+  #     (applied_count) on an EVENT-LOG series still pages the event-log
+  #     alert, so case 10 passes because of the tier label and not because of
+  #     the kind.
+  - interval: 30s
+    name: event-log divergence still pages after the tier split
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="eventlog"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbTierDiverged
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              displayName: "NoETL EHDB: tier diverged from the authoritative event log"
+
+  # 12. The projection policy fires on a sustained projection climb.
+  - interval: 30s
+    name: projection divergence still accruing past the settle window pages the projection alert
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              displayName: "NoETL EHDB: projection tier diverged from the authoritative projection snapshot"
+
+  # 13. The mirror image of case 10: event-log climbs must not fire the
+  #     projection alert, including on kinds both comparators can emit
+  #     (`order`; `applied_count` is not emitted by the event-log comparator
+  #     today but is the projection episode's kind).
+  - interval: 30s
+    name: event-log divergence does not fire the projection alert
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="missing_event",tier="eventlog"}'
+        values: '0+1x80'
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="eventlog"}'
+        values: '0+1x80'
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="order",tier="eventlog"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts: []
+
+  # 14. The projection policy keeps the 1800s settle window: a climb evaluated
+  #     at 10m must stay silent.
+  - interval: 30s
+    name: a projection climb shorter than the settle window does not page yet
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts: []
+
+  # 15. ⭐ The KNOWN PATTERN documented on the projection policy: one execution
+  #     sampled every 5 minutes, 12 samples over about an hour, then the
+  #     sampler stops re-sampling it. It keeps increase(...[10m]) above 0 for
+  #     longer than 1800s, so the projection alert fires (40m) and resolves
+  #     once the window has emptied (75m). This pins what the policy's
+  #     documentation says WILL page.
+  - interval: 5m
+    name: the known projection applied_count episode pages, then resolves
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
+        values: '0+1x12 12x10'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              displayName: "NoETL EHDB: projection tier diverged from the authoritative projection snapshot"
+      - eval_time: 75m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts: []
+
+  # 16. Projection twin of case 3: a short projection burst that stops must
+  #     not page.
+  - interval: 30s
+    name: a transient projection burst that stops does not page
+    input_series:
+      - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
+        values: '0+1x10 11x70'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: EhdbProjectionTierDiverged
+        exp_alerts: []
