@@ -39,6 +39,8 @@ WANT = {
         "EhdbMirrorRedeliveringInBulk",
     "NoETL EHDB: projection tier diverged from the authoritative projection snapshot":
         "EhdbProjectionTierDiverged",
+    "NoETL EHDB: projection applied-count divergence storm":
+        "EhdbProjectionAppliedCountStorm",
 }
 MARKER = "noetl_ehdb_crossstore_divergence_total"
 
