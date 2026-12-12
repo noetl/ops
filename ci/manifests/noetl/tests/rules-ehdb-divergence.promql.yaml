@@ -3,7 +3,7 @@ groups:
   interval: 30s
   rules:
   - alert: EhdbTierDiverged
-    expr: sum by (cluster, namespace, pod) (increase(noetl_ehdb_crossstore_divergence_total{kind!~"content|duplicate_event"}[10m])) > 0
+    expr: sum by (cluster, namespace, pod) (increase(noetl_ehdb_crossstore_divergence_total{tier="eventlog",kind!~"content|duplicate_event"}[10m])) > 0
     for: 1800s
     labels:
       severity: page
@@ -23,3 +23,17 @@ groups:
       severity: page
     annotations:
       displayName: 'NoETL EHDB: the mirror is re-delivering events in bulk'
+  - alert: EhdbProjectionTierDiverged
+    expr: sum by (cluster, namespace, pod) (increase(noetl_ehdb_crossstore_divergence_total{tier="projection",kind!="applied_count"}[10m])) > 0
+    for: 1800s
+    labels:
+      severity: page
+    annotations:
+      displayName: 'NoETL EHDB: projection tier diverged from the authoritative projection snapshot'
+  - alert: EhdbProjectionAppliedCountStorm
+    expr: sum by (cluster, namespace, pod) (increase(noetl_ehdb_crossstore_divergence_total{tier="projection",kind="applied_count"}[1h])) > 15
+    for: 0s
+    labels:
+      severity: page
+    annotations:
+      displayName: 'NoETL EHDB: projection applied-count divergence storm'

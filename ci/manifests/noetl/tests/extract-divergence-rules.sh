@@ -4,7 +4,7 @@
 #
 # WHY A PROJECTION AND NOT A SECOND COPY
 #
-# These two conditions ship as Cloud Monitoring alertPolicies — the one
+# These conditions ship as Cloud Monitoring alertPolicies — the one
 # alerting path that actually delivers (noetl/ai-meta#238; the GMP `Rules`
 # path is inert).  promtool cannot read that format, so the expressions have
 # to be restated in prometheus form to be testable.
@@ -37,6 +37,10 @@ WANT = {
         "EhdbTierContentDiverged",
     "NoETL EHDB: the mirror is re-delivering events in bulk":
         "EhdbMirrorRedeliveringInBulk",
+    "NoETL EHDB: projection tier diverged from the authoritative projection snapshot":
+        "EhdbProjectionTierDiverged",
+    "NoETL EHDB: projection applied-count divergence storm":
+        "EhdbProjectionAppliedCountStorm",
 }
 MARKER = "noetl_ehdb_crossstore_divergence_total"
 
