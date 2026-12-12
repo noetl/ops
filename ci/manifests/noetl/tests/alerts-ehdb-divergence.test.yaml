@@ -263,12 +263,14 @@ tests:
   #     split), and not the applied_count storm (peak increase[1h] ~12.1 < 15).
   #     Modelled as production sees it: a 30 s GMP scrape of a counter that is
   #     already non-zero, so increase() extrapolation is included. The series
-  #     is flat at 100 for the first 65 minutes.
+  #     is flat at 100 for the first 65 minutes. Note promtool's `axn`
+  #     notation expands to n+1 samples, so `x129` is 130 samples and `x9`
+  #     holds each value for 10 samples (5 minutes).
   - interval: 30s
     name: the known projection applied_count episode stays silent on every divergence alert
     input_series:
       - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
-        values: '100x130 101x10 102x10 103x10 104x10 105x10 106x10 107x10 108x10 109x10 110x10 111x10 112x10 112x240'
+        values: '100x129 101x9 102x9 103x9 104x9 105x9 106x9 107x9 108x9 109x9 110x9 111x9 112x9 112x240'
     alert_rule_test:
       - eval_time: 100m
         alertname: EhdbTierDiverged
@@ -296,7 +298,7 @@ tests:
     name: fourteen projection applied_count divergences in an hour are tolerated
     input_series:
       - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
-        values: '100x130 101x6 102x6 103x6 104x6 105x6 106x6 107x6 108x6 109x6 110x6 111x6 112x6 113x6 114x6 114x240'
+        values: '100x129 101x5 102x5 103x5 104x5 105x5 106x5 107x5 108x5 109x5 110x5 111x5 112x5 113x5 114x5 114x240'
     alert_rule_test:
       - eval_time: 104m
         alertname: EhdbProjectionAppliedCountStorm
@@ -308,7 +310,7 @@ tests:
     name: fifteen projection applied_count divergences in an hour page the storm alert
     input_series:
       - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
-        values: '100x130 101x6 102x6 103x6 104x6 105x6 106x6 107x6 108x6 109x6 110x6 111x6 112x6 113x6 114x6 115x6 115x240'
+        values: '100x129 101x5 102x5 103x5 104x5 105x5 106x5 107x5 108x5 109x5 110x5 111x5 112x5 113x5 114x5 115x5 115x240'
     alert_rule_test:
       - eval_time: 116m
         alertname: EhdbProjectionAppliedCountStorm
@@ -324,7 +326,7 @@ tests:
     name: two overlapping projection applied_count episodes page the storm alert
     input_series:
       - series: 'noetl_ehdb_crossstore_divergence_total{kind="applied_count",tier="projection"}'
-        values: '100x130 102x10 104x10 106x10 108x10 110x10 112x10 114x10 116x10 118x10 120x10 122x10 124x10 124x240'
+        values: '100x129 102x9 104x9 106x9 108x9 110x9 112x9 114x9 116x9 118x9 120x9 122x9 124x9 124x240'
     alert_rule_test:
       - eval_time: 120m
         alertname: EhdbProjectionAppliedCountStorm
