@@ -18,7 +18,7 @@ PROD=gke_shastaratech-noetl-prod_us-central1_noetl-prod-autopilot
 PROJECT=shastaratech-noetl-prod
 ```
 
-## 1. The `us-central1` SSD quota and the 3-node ceiling
+## 1. The `us-central1` SSD quota and the node ceiling
 
 ### What the alert is
 
@@ -47,16 +47,23 @@ So at 3 nodes there were 119 GB free:
 - **One** extra node fits: 381 + ~100 = 481 / 500.
 - **Two** extra nodes would not: 481 + ~100 = 581 > 500.
 
-That is the 3-node ceiling plus exactly one spare node.
+So the quota holds at most **4** nodes with the current PVCs: the 3-node
+steady state plus exactly one spare node. A 5th node does not fit.
 
-**Why the alert flaps.** When the autoscaler briefly adds a 4th node, usage
-reaches 481 GB and the headroom drops to 19 GB, below the 100 GB threshold.
-When that node goes away, usage returns to 381 and the headroom to 119 GB, but
-the daily-max window keeps the peak for up to 24 h, so the alert opens and
-resolves repeatedly. On 2026-12-09 it opened at 9:17, 10:17 and 10:22 AM PT and
-was still open at 10:22 AM PT. A flap is therefore not necessarily a new
-incident, but it does mean that during those 24 h the cluster came within one
-boot disk of being unable to add a node.
+**Why the alert flaps.** The explanation recorded in noetl/ops#424 is that
+usage briefly crosses the threshold when the autoscaler adds a 4th node:
+381 + ~100 = 481 GB, leaving 19 GB of headroom, below the 100 GB threshold.
+(The 4th node is inferred from the alert and the arithmetic; the investigation
+itself observed 3 nodes.) At 481 GB the headroom is less than one boot disk,
+so the autoscaler cannot add another node while usage stays there.
+
+On 2026-12-09 the investigation recorded an open/resolve pair at 9:17/9:20 AM
+PT, another opening at 10:17 AM PT, and an opening at 10:22 AM PT that was
+still open while the investigation ran (~10:48–11:05 AM PT). The daily-max
+window is designed to keep a peak for up to 24 h, so a resolve after only a
+few minutes is not explained by the window alone; the cause of the short
+resolves was not investigated. Whatever the mechanism, each opening means the
+daily-max usage came within one boot disk of the limit.
 
 ### Precedent: 2026-10-21
 
@@ -87,8 +94,10 @@ gcloud compute disks list --project "$PROJECT" \
   --format='table(name,sizeGb,type.basename(),zone.basename(),status)'
 ```
 
-Compare against the daily-max view the alert uses: a lower instant reading than
-expected can simply be a lagging sample, not recovery.
+The alert evaluates the daily max of the Cloud Monitoring quota metrics. The
+policy documentation notes that those metric samples can lag the true value
+(on 2026-10-21 the metric read 381 while `gcloud` read 481), so treat the
+`gcloud` reading as the current truth and the alert state as a 24 h view.
 
 ### Requesting a quota increase (owner action)
 
@@ -98,8 +107,11 @@ for example, 1000 GB.
 
 1. Open the Google Cloud console for project `shastaratech-noetl-prod` and go
    to **IAM & Admin → Quotas & System Limits**.
-2. Filter by the metric **SSD Total Storage (GB)** (`SSD_TOTAL_GB`) and the
-   dimension **region: us-central1**.
+2. Filter for the quota `SSD_TOTAL_GB` (limit name
+   `SSD-TOTAL-GB-per-project-region`, metric
+   `compute.googleapis.com/ssd_total_storage`) with dimension
+   **region: us-central1**. The console's display name for the quota may
+   differ from this id; match on the id or the Compute Engine SSD disk quota.
 3. Select that quota row and choose **Edit quotas** (request increase).
 4. Enter the new limit (for example `1000`) and a short justification, e.g.
    "Autopilot node boot disks + RWO PVCs; need headroom for a spare zone-f node
@@ -144,6 +156,16 @@ land on a node in `us-central1-f`.
 - `noetl-worker-rust` and saqbit publisher pods had recently failed scheduling
   with `Insufficient memory` / `Insufficient cpu`.
 
+**PVC sizes.** The quota breakdown in section 1 uses the live sizes recorded
+on 2026-12-09 (writer `premium-rwo` 10Gi, eventbus PVCs 50Gi + 10Gi, server
+10Gi). `ci/manifests/noetl/pvc-ehdb-storage-prod.yaml` declares
+`noetl-cmdbus-writer-0-data` 20Gi and `noetl-eventbus-kv-0-data` 20Gi, so a
+reader adding up the manifest gets different numbers; use live sizes from
+`gcloud compute disks list` for quota arithmetic. The storage alert
+documentation in `alertpolicies.json` (checked 2026-10-20 and 2026-11-03)
+also lists a 5th prod PVC, `signal-mesh-store`, which the 2026-12-09
+breakdown does not mention separately.
+
 **The failure shape.** When the server pod terminates, its request
 (256Mi / 250m) is freed on the zone-f node. If a Pending pod takes that freed
 capacity first, the server pod stays Pending until Autopilot adds another
@@ -156,6 +178,13 @@ a larger slot and so attractive to more Pending pods.
 
 Restarting either pod is a prod change: it needs the owner's OK for that
 restart. Everything in the pre-flight is read-only.
+
+Impact: restarting `noetl-server-rust-embedded-0` means a gap in the server
+API (replicas 1). `noetl-cmdbus-writer-0` hosts **both** the command bus and
+the event bus, so restarting it stops dispatch for the restart window
+(`ci/manifests/noetl/470-writer-readiness-apply.md`), and its event-claim
+face has been measured binding about 5 min after container start. The owner's
+OK should cover that dispatch gap, not only the scheduling risk.
 
 ### 3.1 Pre-flight (read-only)
 
@@ -193,9 +222,13 @@ with the owner:
 
 - The zone-f node has enough free **requested** memory and CPU, plus a free pod
   slot, to hold the pod being restarted **without** relying on the capacity the
-  pod frees when it terminates — or nothing is Pending that could use that
-  freed capacity. At the 2026-12-09 snapshot the zone-f node was at 99% memory
-  requests and 30/32 slots, so this condition did **not** hold by itself.
+  pod frees when it terminates. An empty Pending list is **not** a substitute:
+  it reserves nothing, and a new pod (for example from the qaoa-maxcut fan-out
+  or a KEDA scale-out) can appear after the check and take the freed slot. If
+  the zone-f node has no such spare room, proceed only if the owner has
+  arranged an enforced pause of scale-out for the restart window, or has
+  accepted the risk explicitly. At the 2026-12-09 snapshot the zone-f node was
+  at 99% memory requests and 30/32 slots, so this condition did **not** hold.
 - No pod is Pending for `Insufficient memory` / `Insufficient cpu`.
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
   zone-f scale-up could succeed if the pod does get stuck.
@@ -212,7 +245,8 @@ asking workload owners to pause non-critical saqbit/KEDA scale-out for about
 
 - Make sure the Pending list from pre-flight step 3 is empty before deleting
   anything. A pod that is Pending because of resources is the one that can be
-  scheduled into the freed request.
+  scheduled into the freed request. This is necessary but not sufficient; see
+  the go/no-go condition in 3.1.
 - Restart in a quiet window (above) so autoscaled workloads are not creating
   new pods at the same moment.
 - Keep the restart short: watch the pod continuously (step 3.3) so a stuck
@@ -225,10 +259,17 @@ and re-attaches the same PVCs. Do **not** apply the StatefulSet manifests to
 restart (applying them is owner-gated and can carry unrelated drift; see their
 headers).
 
+Start a label-based watch in a second terminal **before** deleting, so it does
+not miss the replacement pod (`kubectl delete` waits for the old pod to go,
+and a watch on the exact name started afterwards can exit with `NotFound`
+before the replacement exists):
+
 ```bash
-# Server first OR writer first — but never both at once.
+# Terminal 2, started first:
+kubectl --context "$PROD" -n noetl get pods -l app=noetl-server-rust-embedded -o wide -w
+
+# Terminal 1 — server first OR writer first, but never both at once:
 kubectl --context "$PROD" -n noetl delete pod noetl-server-rust-embedded-0
-kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 -o wide -w
 ```
 
 Wait until the pod is `Running` and `Ready`, and on a `us-central1-f` node,
@@ -237,24 +278,43 @@ then check it serves:
 ```bash
 kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 \
   -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName'
-kubectl --context "$PROD" -n noetl exec noetl-server-rust-embedded-0 -c noetl-server -- \
-  wget -qO- http://localhost:8082/api/health/ready
+# The server's readinessProbe is HTTP GET /api/health/ready on 8082, so
+# Ready=true means that endpoint answered successfully:
+kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status}{"\n"}{end}'
 kubectl --context "$PROD" -n noetl logs noetl-server-rust-embedded-0 -c noetl-server --tail=200 | grep -iE 'error|panic'
 ```
 
 Only after the server is healthy, do the same for the writer:
 
 ```bash
+# Terminal 2, started first:
+kubectl --context "$PROD" -n noetl get pods -l app=noetl-cmdbus-writer -o wide -w
+
+# Terminal 1:
 kubectl --context "$PROD" -n noetl delete pod noetl-cmdbus-writer-0
-kubectl --context "$PROD" -n noetl get pod noetl-cmdbus-writer-0 -o wide -w
-kubectl --context "$PROD" -n noetl exec noetl-cmdbus-writer-0 -c noetl-worker -- \
-  wget -qO- http://localhost:9090/readyz
+
+# After it is Running, on a us-central1-f node:
+kubectl --context "$PROD" -n noetl get pod noetl-cmdbus-writer-0 \
+  -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName,RESTARTS:.status.containerStatuses[*].restartCount'
+kubectl --context "$PROD" -n noetl logs noetl-cmdbus-writer-0 -c noetl-worker --timestamps | tail -80
 ```
 
-The writer's faces bind at different times after start; event claim has been
-measured binding minutes after the metrics port (see
-`ci/manifests/noetl/470-writer-readiness-apply.md`). Give it time before
-calling it stuck, but keep watching its scheduling state.
+The writer's readinessProbe in
+`ci/manifests/noetl/cmdbus-writer-statefulset-prod.yaml` is a `tcpSocket`
+check on `cmdbus-claim`; the `/readyz` probe swap is staged, not applied
+(`ci/manifests/noetl/470-writer-readiness-apply.md`). So writer Ready=true
+only shows that command claim is listening. The faces bind at different times:
+on the 2026-10-16 restart, command claim bound at 2.6 s, event ingest at
+56.0 s, the tier service at 60.5 s and event claim at 308.4 s after container
+start. Before treating the writer restart as complete, confirm from the
+writer's own log lines (with timestamps) that the later faces, especially
+event claim on `:9104`, have come up, and that the pod has not restarted.
+
+(`curl`/`wget` are recorded as absent from the NoETL images in the #470
+document, while other runbooks use `wget` inside these containers; this
+runbook therefore verifies with pod status and logs rather than an in-container
+HTTP client.)
 
 If only one of the two needs a restart, restart only that one.
 
