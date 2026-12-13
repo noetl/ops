@@ -216,10 +216,15 @@ kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
 # 2. Requested resources per node (look for the zone-f node; 2026-12-09: ~99% memory):
 for n in $(kubectl --context "$PROD" get nodes \
     -l topology.kubernetes.io/zone=us-central1-f -o name); do
-  echo "== $n"; kubectl --context "$PROD" describe "$n" | sed -n '/Non-terminated Pods/,/Events/p'
+  echo "== $n"
+  kubectl --context "$PROD" get "$n" \
+    -o custom-columns='NODE:.metadata.name,PODS_ALLOCATABLE:.status.allocatable.pods,MEM_ALLOCATABLE:.status.allocatable.memory,CPU_ALLOCATABLE:.status.allocatable.cpu'
+  kubectl --context "$PROD" describe "$n" | sed -n '/Non-terminated Pods/,/Events/p'
 done
-#    The output shows the "Non-terminated Pods" count against the node's pod
-#    capacity, its taints, and the "Allocated resources" requests.
+#    The first line gives the node's allocatable pod count, memory and CPU;
+#    the describe output gives the "Non-terminated Pods" count and the
+#    "Allocated resources" requests and percentages. Compare them for the
+#    free pod slot and free requested memory/CPU in the go/no-go below.
 
 # 2b. Is each zone-f node schedulable (Ready, not cordoned, no blocking taints)?
 kubectl --context "$PROD" get nodes -l topology.kubernetes.io/zone=us-central1-f
@@ -229,7 +234,7 @@ for n in $(kubectl --context "$PROD" get nodes \
 done
 
 # 2c. CronJobs that could start a pod during the restart window:
-kubectl --context "$PROD" -n noetl get cronjobs
+kubectl --context "$PROD" get cronjobs -A
 
 # 3. Pods already Pending anywhere (they are the ones that can take a freed slot):
 kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
@@ -265,8 +270,9 @@ with the owner:
 - Every zone-f node that could take the restarted pod is Ready, not cordoned
   (`SchedulingDisabled`), and has no taint that would keep the pod off it
   (for example an autoscaler to-be-deleted taint, or an upgrade/maintenance
-  taint). The PDBs block voluntary autoscaler drains, not upgrade or
-  maintenance drains. The 2026-10-21 precedent was a draining node.
+  taint). The PDBs stop voluntary autoscaler drains, but
+  during GKE upgrades they only delay eviction (for up to about an hour)
+  before it can proceed, so do not rely on them there. The 2026-10-21 precedent was a draining node.
 - No pod is Pending, for any reason (pre-flight step 3).
 - No CronJob in namespace `noetl` (or another namespace that schedules into
   zone f) is due to start during the restart window; a CronJob pod can take
@@ -367,15 +373,29 @@ waits for them to complete, exercising dispatch through the command and event
 buses:
 
 ```bash
-# A separate terminal (Terminal 2 is busy with the watch).
+# A separate terminal (Terminal 2 is busy with the watch), from the ops repo root.
+# Runs in a subshell so an abort does not close your terminal.
 # The smoke expects the server at 127.0.0.1:18082.
-lsof -nP -iTCP:18082 -sTCP:LISTEN && echo "18082 already in use - stop here"
-kubectl --context "$PROD" -n noetl port-forward svc/noetl-server-rust 18082:8082 &
-PF_PID=$!
-trap 'kill "$PF_PID" 2>/dev/null' EXIT
-for i in $(seq 1 30); do lsof -nP -iTCP:18082 -sTCP:LISTEN >/dev/null && break; sleep 1; done
-ci/prod-smoke/server_smoke.sh after-restart; rc=$?
-echo "smoke exit status: $rc"
+(
+  if lsof -nP -iTCP:18082 -sTCP:LISTEN; then
+    echo "18082 already in use - aborting (could be another cluster)"; exit 1
+  fi
+  kubectl --context "$PROD" -n noetl port-forward svc/noetl-server-rust 18082:8082 &
+  PF_PID=$!
+  up=0
+  for i in $(seq 1 30); do
+    kill -0 "$PF_PID" 2>/dev/null || break
+    if lsof -nP -iTCP:18082 -sTCP:LISTEN >/dev/null; then up=1; break; fi
+    sleep 1
+  done
+  if [ "$up" != 1 ] || ! kill -0 "$PF_PID" 2>/dev/null; then
+    echo "prod port-forward did not come up - aborting"; kill "$PF_PID" 2>/dev/null; exit 1
+  fi
+  ci/prod-smoke/server_smoke.sh after-restart; rc=$?
+  kill "$PF_PID" 2>/dev/null; wait "$PF_PID" 2>/dev/null
+  echo "smoke exit status: $rc"
+  exit "$rc"
+)
 ```
 
 Expect each check line to contain `ok` and `smoke exit status: 0`. The smoke starts
