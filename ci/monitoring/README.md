@@ -135,3 +135,13 @@ channel, repeat the test rather than inferring:
 
 Cloud Monitoring does not log incidents to Cloud Logging by default, so the
 mailbox is the only signal — there is nothing to grep for.
+
+## Capacity and restart runbook
+
+The two capacity policies (`NoETL capacity: regional SSD quota has no room for
+another node` and `NoETL capacity: a GCE quota-exceeded refusal on regional
+SSD`) are explained, with the `us-central1` SSD quota ceiling, the zone-f
+reschedule risk and the safe restart procedure for
+`noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0`, in
+[runbooks/noetl-prod-capacity-zone-f-restart.md](../../runbooks/noetl-prod-capacity-zone-f-restart.md)
+(noetl/ops#424 items 2 and 3).
