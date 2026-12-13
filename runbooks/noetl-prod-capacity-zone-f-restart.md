@@ -28,7 +28,13 @@ of `SSD_TOTAL_GB` usage in `us-central1` leaves less than 100 GB of headroom,
 for 300 s. It uses `max_over_time[1d]` because the quota metrics are only
 sampled when the allocation changes; the policy documentation explains why an
 instant read is unreliable. A consequence is that the alert can stay open for
-up to 24 h after the condition has passed.
+up to 24 h after the current usage has recovered, until the peak leaves the
+1-day window.
+
+The companion policy `NoETL capacity: a GCE quota-exceeded refusal on regional
+SSD` (ERROR/p2) fires with `duration: 0s` when GCE records a
+`quota_exceeded` event for `ssd_total_storage` within 15 min. It means an
+allocation, almost always an autoscaler node add, was actually refused.
 
 100 GB is one Autopilot node boot disk (the policy documentation records
 ~100 GB `pd-balanced` per `ek-standard-8` node), and boot disks count against
@@ -41,6 +47,11 @@ up to 24 h after the condition has passed.
 | 3 Autopilot nodes × ~100 GB boot disk | ~300 |
 | PVCs 10 + 10 + 10 + 50 | 80 |
 | **Usage / limit** | **381 / 500** |
+
+The investigation gives the breakdown as "3 autopilot nodes x ~100 GB boot +
+PVCs 10+10+10+50" and the usage as 381 / 500; ~300 + 80 accounts for 380 of
+the 381 GB, the difference being rounding in the approximate boot-disk size
+(on 2026-10-21 the PVCs totalled 81 GB).
 
 So at 3 nodes there were 119 GB free:
 
@@ -57,9 +68,9 @@ usage briefly crosses the threshold when the autoscaler adds a 4th node:
 itself observed 3 nodes.) At 481 GB the headroom is less than one boot disk,
 so the autoscaler cannot add another node while usage stays there.
 
-On 2026-12-09 the investigation recorded an open/resolve pair at 9:17/9:20 AM
-PT, another opening at 10:17 AM PT, and an opening at 10:22 AM PT that was
-still open while the investigation ran (~10:48–11:05 AM PT). The daily-max
+On 2026-12-09 the investigation (read-only, run ~10:48–11:05 AM PT) recorded
+"earlier pairs 9:17/9:20, 10:17..." AM PT and "ALERT Dec 9 10:22 AM PT ...
+still open at 10:22 AM PT" in noetl/ops#424. The daily-max
 window is designed to keep a peak for up to 24 h, so a resolve after only a
 few minutes is not explained by the window alone; the cause of the short
 resolves was not investigated. Whatever the mechanism, each opening means the
@@ -89,7 +100,9 @@ deleted directly (for example by a StatefulSet roll or `kubectl delete pod`).
 gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
   | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
 
-# Which disks make up the usage (check before growing any PVC):
+# Which disks make up the usage (check before growing any PVC).
+# Lists every zone/region; keep only zones starting with us-central1 and
+# types pd-balanced / pd-ssd, which are what count against SSD_TOTAL_GB:
 gcloud compute disks list --project "$PROJECT" \
   --format='table(name,sizeGb,type.basename(),zone.basename(),status)'
 ```
@@ -119,8 +132,8 @@ for example, 1000 GB.
 5. Submit and wait for the request to be approved; some requests are reviewed
    rather than granted immediately.
 6. Afterwards, re-run the read-only check above and confirm the new limit. The
-   "no room for another node" alert clears up to 24 h after the daily-max
-   headroom is back above 100 GB.
+   "no room for another node" alert resolves once the daily-max headroom is at
+   least 100 GB, which can be up to 24 h after the current headroom recovered.
 
 The policy documentation says explicitly: the fix is a quota increase, **not**
 deleting disks.
@@ -159,8 +172,10 @@ land on a node in `us-central1-f`.
 **PVC sizes.** The quota breakdown in section 1 uses the live sizes recorded
 on 2026-12-09 (writer `premium-rwo` 10Gi, eventbus PVCs 50Gi + 10Gi, server
 10Gi). `ci/manifests/noetl/pvc-ehdb-storage-prod.yaml` declares
-`noetl-cmdbus-writer-0-data` 20Gi and `noetl-eventbus-kv-0-data` 20Gi, so a
-reader adding up the manifest gets different numbers; use live sizes from
+`noetl-cmdbus-writer-0-data` 20Gi and `noetl-eventbus-kv-0-data` 20Gi, and
+also declares `noetl-ehdb-tier-0-data` (30Gi), which the writer manifest says
+has never existed in prod, so a reader adding up the manifest gets different
+numbers; use live sizes from
 `gcloud compute disks list` for quota arithmetic. The storage alert
 documentation in `alertpolicies.json` (checked 2026-10-20 and 2026-11-03)
 also lists a 5th prod PVC, `signal-mesh-store`, which the 2026-12-09
@@ -229,7 +244,7 @@ with the owner:
   arranged an enforced pause of scale-out for the restart window, or has
   accepted the risk explicitly. At the 2026-12-09 snapshot the zone-f node was
   at 99% memory requests and 30/32 slots, so this condition did **not** hold.
-- No pod is Pending for `Insufficient memory` / `Insufficient cpu`.
+- No pod is Pending, for any reason (pre-flight step 3).
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
   zone-f scale-up could succeed if the pod does get stuck.
 - Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
@@ -243,8 +258,8 @@ asking workload owners to pause non-critical saqbit/KEDA scale-out for about
 
 ### 3.2 Avoid a Pending pod taking the freed slot
 
-- Make sure the Pending list from pre-flight step 3 is empty before deleting
-  anything. A pod that is Pending because of resources is the one that can be
+- Make sure the Pending list from pre-flight step 3 is empty (any reason)
+  before deleting anything. A pod that is Pending because of resources is the one that can be
   scheduled into the freed request. This is necessary but not sufficient; see
   the go/no-go condition in 3.1.
 - Restart in a quiet window (above) so autoscaled workloads are not creating
@@ -297,7 +312,9 @@ kubectl --context "$PROD" -n noetl delete pod noetl-cmdbus-writer-0
 # After it is Running, on a us-central1-f node:
 kubectl --context "$PROD" -n noetl get pod noetl-cmdbus-writer-0 \
   -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName,RESTARTS:.status.containerStatuses[*].restartCount'
-kubectl --context "$PROD" -n noetl logs noetl-cmdbus-writer-0 -c noetl-worker --timestamps | tail -80
+# Whole current-container log, not a tail: event claim binds ~5 min after start.
+kubectl --context "$PROD" -n noetl logs noetl-cmdbus-writer-0 -c noetl-worker --timestamps \
+  | grep -E '9103|9104|9110| up|listen|bind'
 ```
 
 The writer's readinessProbe in
@@ -307,9 +324,21 @@ check on `cmdbus-claim`; the `/readyz` probe swap is staged, not applied
 only shows that command claim is listening. The faces bind at different times:
 on the 2026-10-16 restart, command claim bound at 2.6 s, event ingest at
 56.0 s, the tier service at 60.5 s and event claim at 308.4 s after container
-start. Before treating the writer restart as complete, confirm from the
-writer's own log lines (with timestamps) that the later faces, especially
-event claim on `:9104`, have come up, and that the pod has not restarted.
+start. Before treating the writer restart as complete, wait until at least
+~5 min after container start and confirm from the writer's own log lines
+(with timestamps) that the later faces, especially event claim on `:9104`,
+have come up, and that the pod has not restarted.
+
+Ready, `restarts=0` and "listener up" log lines are still not proof that the
+writer serves: in noetl/ai-meta#469 the writer accepted TCP and never sent
+HTTP headers for over a day while the pod read Ready, `restarts=0`, every
+listener logged "up", and there were zero ERROR lines (see the staged-probe
+comment in `cmdbus-writer-statefulset-prod.yaml`). Finish with a functional
+check: run the prod smoke (`ci/prod-smoke/server_smoke.sh`, which starts
+playbooks through the server and waits for them to complete) and confirm the
+executions reach `COMPLETED`, which exercises dispatch through the command
+and event buses. The smoke starts real executions, so include it in the
+owner's OK for the restart.
 
 (`curl`/`wget` are recorded as absent from the NoETL images in the #470
 document, while other runbooks use `wget` inside these containers; this
