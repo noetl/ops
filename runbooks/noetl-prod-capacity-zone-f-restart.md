@@ -209,7 +209,8 @@ a larger slot and so attractive to more Pending pods.
 ## 3. Safe restart procedure (server and writer)
 
 Restarting either pod is a prod change: it needs the owner's OK for that
-restart. Everything in the pre-flight is read-only.
+restart, including the baseline smoke below, which starts real prod
+executions. The other pre-flight checks are read-only.
 
 Impact: restarting `noetl-server-rust-embedded-0` means a gap in the server
 API (replicas 1). `noetl-cmdbus-writer-0` hosts **both** the command bus and
@@ -218,7 +219,7 @@ the event bus, so restarting it stops dispatch for the restart window
 face has been measured binding about 5 min after container start. The owner's
 OK should cover that dispatch gap, not only the scheduling risk.
 
-### 3.1 Pre-flight (read-only)
+### 3.1 Pre-flight
 
 ```bash
 PROJECT=shastaratech-noetl-prod
@@ -233,10 +234,11 @@ for n in $(kubectl --context "$PROD" get nodes \
     -l topology.kubernetes.io/zone=us-central1-f -o name); do
   echo "== $n"
   kubectl --context "$PROD" get "$n" \
-    -o custom-columns='NODE:.metadata.name,PODS_ALLOCATABLE:.status.allocatable.pods,MEM_ALLOCATABLE:.status.allocatable.memory,CPU_ALLOCATABLE:.status.allocatable.cpu'
+    -o custom-columns='NODE:.metadata.name,PODS_ALLOCATABLE:.status.allocatable.pods,MEM_ALLOCATABLE:.status.allocatable.memory,CPU_ALLOCATABLE:.status.allocatable.cpu,EPHEMERAL_ALLOCATABLE:.status.allocatable.ephemeral-storage'
   kubectl --context "$PROD" describe "$n" | sed -n '/Non-terminated Pods/,/Events/p'
 done
-#    The first line gives the node's allocatable pod count, memory and CPU;
+#    The first line gives the node's allocatable pod count, memory, CPU and
+#    ephemeral storage;
 #    the describe output gives the "Non-terminated Pods" count and the
 #    "Allocated resources" requests and percentages. Compare them for the
 #    free pod slot and free requested memory/CPU in the go/no-go below.
@@ -380,7 +382,11 @@ kubectl --context "$PROD" -n noetl logs noetl-server-rust-embedded-0 -c noetl-se
 ```
 
 If the writer also needs a restart, do it only after the restarted pod above
-is healthy and verified:
+is healthy and verified, **and** after re-running the section 3.1 checks and
+go/no-go (including a fresh baseline smoke, run before those checks) sized for
+the writer's requests (1 cpu / 1Gi / 1Gi ephemeral storage). The server restart
+may have changed what is free on the zone-f node, and the writer needs more
+room than the server:
 
 ```bash
 PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
@@ -430,8 +436,11 @@ with the pod's logs rather than deleting it again.
 
 ### 3.4 Functional check after either restart
 
-Run this once before deleting any pod, as the pre-flight baseline, and
-again after whichever pod was restarted, including a server-only
+Run this once **before** the section 3.1 capacity checks, as the pre-flight
+baseline: the smoke starts real executions, which can trigger scale-out, use
+headroom or create Pending pods, so the capacity checks must come after it and
+immediately before the deletion. Run it again after whichever pod was
+restarted, including a server-only
 restart (the interop-config README likewise runs the smokes after each
 server restart).
 
@@ -462,7 +471,8 @@ PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the curr
   if [ "$up" != 1 ] || ! kill -0 "$PF_PID" 2>/dev/null; then
     echo "prod port-forward did not come up - aborting"; kill "$PF_PID" 2>/dev/null; exit 1
   fi
-  S=http://127.0.0.1:18082 ci/prod-smoke/server_smoke.sh after-restart; rc=$?
+  LABEL=after-restart   # use LABEL=before-restart for the baseline run
+  S=http://127.0.0.1:18082 ci/prod-smoke/server_smoke.sh "$LABEL"; rc=$?
   kill "$PF_PID" 2>/dev/null; wait "$PF_PID" 2>/dev/null
   echo "smoke exit status: $rc"
   exit "$rc"
