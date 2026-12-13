@@ -63,7 +63,7 @@ So at 3 nodes there were 119 GB free:
 So the quota holds at most **4** nodes with the current PVCs: the 3-node
 steady state plus exactly one spare node. A 5th node does not fit.
 
-**Why the alert flaps.** The explanation recorded in noetl/ops#424 is that
+**Why the alert opens.** The explanation recorded in noetl/ops#424 is that
 usage briefly crosses the threshold when the autoscaler adds a 4th node:
 381 + ~100 = 481 GB, leaving 19 GB of headroom, below the 100 GB threshold.
 (The 4th node is inferred from the alert and the arithmetic; the investigation
@@ -73,8 +73,10 @@ so the autoscaler cannot add another node while usage stays there.
 noetl/ops#424 records that the alert opened and resolved repeatedly, for
 example at 9:17, 10:17 and 10:22 AM PT on 2026-12-09. The pattern of
 resolves between those openings was not analysed in the evidence, and this
-runbook does not explain it. Each opening means the daily-max usage came
-within one boot disk of the limit.
+runbook does not explain it. Because the alert is built on the daily max, a
+resolve does **not** by itself mean headroom came back; check the `gcloud`
+reading in "Read-only checks" below. Each opening means the daily-max usage
+came within one boot disk of the limit.
 
 ### Precedent: 2026-10-21
 
@@ -214,8 +216,20 @@ kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
 # 2. Requested resources per node (look for the zone-f node; 2026-12-09: ~99% memory):
 for n in $(kubectl --context "$PROD" get nodes \
     -l topology.kubernetes.io/zone=us-central1-f -o name); do
-  echo "== $n"; kubectl --context "$PROD" describe "$n" | sed -n '/Allocated resources/,/Events/p'
+  echo "== $n"; kubectl --context "$PROD" describe "$n" | sed -n '/Non-terminated Pods/,/Events/p'
 done
+#    The output shows the "Non-terminated Pods" count against the node's pod
+#    capacity, its taints, and the "Allocated resources" requests.
+
+# 2b. Is each zone-f node schedulable (Ready, not cordoned, no blocking taints)?
+kubectl --context "$PROD" get nodes -l topology.kubernetes.io/zone=us-central1-f
+for n in $(kubectl --context "$PROD" get nodes \
+    -l topology.kubernetes.io/zone=us-central1-f -o name); do
+  kubectl --context "$PROD" get "$n" -o jsonpath='{.spec.unschedulable}{" "}{.spec.taints}{"\n"}'
+done
+
+# 2c. CronJobs that could start a pod during the restart window:
+kubectl --context "$PROD" -n noetl get cronjobs
 
 # 3. Pods already Pending anywhere (they are the ones that can take a freed slot):
 kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
@@ -248,7 +262,15 @@ with the owner:
   zone-f room and without that pause is outside this safe procedure and is a
   separate break-glass decision for the owner. At the 2026-12-09 snapshot the zone-f node was
   at 99% memory requests and 30/32 slots, so this condition did **not** hold.
+- Every zone-f node that could take the restarted pod is Ready, not cordoned
+  (`SchedulingDisabled`), and has no taint that would keep the pod off it
+  (for example an autoscaler to-be-deleted taint, or an upgrade/maintenance
+  taint). The PDBs block voluntary autoscaler drains, not upgrade or
+  maintenance drains. The 2026-10-21 precedent was a draining node.
 - No pod is Pending, for any reason (pre-flight step 3).
+- No CronJob in namespace `noetl` (or another namespace that schedules into
+  zone f) is due to start during the restart window; a CronJob pod can take
+  the freed slot just like a scaled-out pod.
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
   zone-f scale-up could succeed if the pod does get stuck.
 - Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
@@ -345,19 +367,25 @@ waits for them to complete, exercising dispatch through the command and event
 buses:
 
 ```bash
-# Terminal 2 (the smoke expects the server at 127.0.0.1:18082):
+# A separate terminal (Terminal 2 is busy with the watch).
+# The smoke expects the server at 127.0.0.1:18082.
+lsof -nP -iTCP:18082 -sTCP:LISTEN && echo "18082 already in use - stop here"
 kubectl --context "$PROD" -n noetl port-forward svc/noetl-server-rust 18082:8082 &
 PF_PID=$!
-ci/prod-smoke/server_smoke.sh after-restart
-kill "$PF_PID"
+trap 'kill "$PF_PID" 2>/dev/null' EXIT
+for i in $(seq 1 30); do lsof -nP -iTCP:18082 -sTCP:LISTEN >/dev/null && break; sleep 1; done
+ci/prod-smoke/server_smoke.sh after-restart; rc=$?
+echo "smoke exit status: $rc"
 ```
 
-Expect every line to start with `ok` and exit status 0. The smoke starts
+Expect each check line to contain `ok` and `smoke exit status: 0`. The smoke starts
 real prod executions, including an `openai`-backed travel planner run, so
-include it in the owner's OK for the restart. Another runbook
+include it in the
+owner's OK for the restart. It runs `shastaranch/concierge/turn` and
+`muno/playbooks/itinerary-planner`. Another runbook
 (`runbooks/noetl-ehdb-durability-window.md`) warns that a stale local
 port-forward can route a check to the wrong cluster; confirm nothing else is
-already listening on 18082 (`lsof -nP -iTCP:18082 -sTCP:LISTEN`) before
+already listening on 18082 before
 starting it.
 
 (`curl`/`wget` are recorded as absent from the NoETL images in the #470
