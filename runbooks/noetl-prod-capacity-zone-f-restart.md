@@ -320,6 +320,11 @@ with the owner:
   otherwise deleting the pod applies a pending template change.
 - Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
   and Ready, so you are not restarting one while the other is already down.
+- The baseline functional check (prod smoke, section 3.4) passed before any pod
+  was deleted. Running and Ready do not prove the writer serves (see the
+  noetl/ai-meta#469 note in 3.3), so a baseline is needed to tell a pre-existing
+  failure from one caused by the restart. If the baseline fails, stop and treat
+  it as an incident; restarting anyway is a separate owner decision.
 
 Timing: the 2026-12-09 investigation noted that the
 `saqbit/playbooks/qaoa-maxcut` fan-out runs about every 30–35 min, and proposed
@@ -425,7 +430,8 @@ with the pod's logs rather than deleting it again.
 
 ### 3.4 Functional check after either restart
 
-Run this after whichever pod was restarted, including a server-only
+Run this once before deleting any pod, as the pre-flight baseline, and
+again after whichever pod was restarted, including a server-only
 restart (the interop-config README likewise runs the smokes after each
 server restart).
 
