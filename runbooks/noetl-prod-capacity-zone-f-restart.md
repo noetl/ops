@@ -1,0 +1,303 @@
+# Runbook — prod capacity: regional SSD quota ceiling and zone-f restarts
+
+Tracks [noetl/ops#424](https://github.com/noetl/ops/issues/424) items 2 and 3.
+Documentation only: nothing in this runbook changes a manifest, an alert
+policy or the cluster by itself.
+
+> **Snapshot dates.** Every live number below (quota usage, node counts, pod
+> slots, request percentages, PVC sizes) is a **point-in-time reading from the
+> read-only investigation of 2026-12-09 (~10:48–11:05 AM PT)**, unless another
+> date is given. These values change with autoscaling, PVC growth and quota
+> changes. Re-run the read-only checks in this runbook before acting on them;
+> do not treat them as constants.
+
+Prod context used below:
+
+```bash
+PROD=gke_shastaratech-noetl-prod_us-central1_noetl-prod-autopilot
+PROJECT=shastaratech-noetl-prod
+```
+
+## 1. The `us-central1` SSD quota and the 3-node ceiling
+
+### What the alert is
+
+`NoETL capacity: regional SSD quota has no room for another node`
+(`ci/monitoring/alertpolicies.json`, WARNING/p3) fires when the **daily max**
+of `SSD_TOTAL_GB` usage in `us-central1` leaves less than 100 GB of headroom,
+for 300 s. It uses `max_over_time[1d]` because the quota metrics are only
+sampled when the allocation changes; the policy documentation explains why an
+instant read is unreliable. A consequence is that the alert can stay open for
+up to 24 h after the condition has passed.
+
+100 GB is one Autopilot node boot disk (the policy documentation records
+~100 GB `pd-balanced` per `ek-standard-8` node), and boot disks count against
+`SSD_TOTAL_GB` together with every `pd-ssd`/`pd-balanced` PVC.
+
+### The breakdown (2026-12-09)
+
+| item | GB |
+| :-- | --: |
+| 3 Autopilot nodes × ~100 GB boot disk | ~300 |
+| PVCs 10 + 10 + 10 + 50 | 80 |
+| **Usage / limit** | **381 / 500** |
+
+So at 3 nodes there were 119 GB free:
+
+- **One** extra node fits: 381 + ~100 = 481 / 500.
+- **Two** extra nodes would not: 481 + ~100 = 581 > 500.
+
+That is the 3-node ceiling plus exactly one spare node.
+
+**Why the alert flaps.** When the autoscaler briefly adds a 4th node, usage
+reaches 481 GB and the headroom drops to 19 GB, below the 100 GB threshold.
+When that node goes away, usage returns to 381 and the headroom to 119 GB, but
+the daily-max window keeps the peak for up to 24 h, so the alert opens and
+resolves repeatedly. On 2026-12-09 it opened at 9:17, 10:17 and 10:22 AM PT and
+was still open at 10:22 AM PT. A flap is therefore not necessarily a new
+incident, but it does mean that during those 24 h the cluster came within one
+boot disk of being unable to add a node.
+
+### Precedent: 2026-10-21
+
+From the policy documentation: on 2026-10-21 the autoscaler drained the node
+that held the writer and server (their RWO volumes are in zone f) while every
+scale-up failed with `scale.up.error.quota.exceeded`. Writer and server were
+down for about 32 min until the old node was finally deleted. Usage that day
+was 4 nodes × 100 + 81 GB of PVCs = 481 / 500. The companion alert
+`NoETL capacity: a GCE quota-exceeded refusal on regional SSD` fired about 40
+times between 2026-10-06 and 2026-10-21; at 2026-10-21 09:31Z the refused
+scale-up was for the writer and server pods.
+
+The PDBs in `ci/manifests/noetl/writer-server-pdb-prod.yaml`
+(`maxUnavailable: 0` for `noetl-cmdbus-writer` and
+`noetl-server-rust-embedded`) were added for noetl/ai-meta#497 to stop the
+autoscaler from voluntarily draining that node. They do not block a pod
+deleted directly (for example by a StatefulSet roll or `kubectl delete pod`).
+
+### Read-only checks
+
+```bash
+# Instant quota reading (limit and usage) for the region:
+gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
+  | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
+
+# Which disks make up the usage (check before growing any PVC):
+gcloud compute disks list --project "$PROJECT" \
+  --format='table(name,sizeGb,type.basename(),zone.basename(),status)'
+```
+
+Compare against the daily-max view the alert uses: a lower instant reading than
+expected can simply be a lagging sample, not recovery.
+
+### Requesting a quota increase (owner action)
+
+Raising the quota is an owner decision and action; this runbook only records
+the steps. noetl/ops#424 suggests raising `SSD_TOTAL_GB` in `us-central1` to,
+for example, 1000 GB.
+
+1. Open the Google Cloud console for project `shastaratech-noetl-prod` and go
+   to **IAM & Admin → Quotas & System Limits**.
+2. Filter by the metric **SSD Total Storage (GB)** (`SSD_TOTAL_GB`) and the
+   dimension **region: us-central1**.
+3. Select that quota row and choose **Edit quotas** (request increase).
+4. Enter the new limit (for example `1000`) and a short justification, e.g.
+   "Autopilot node boot disks + RWO PVCs; need headroom for a spare zone-f node
+   so a restarted server/writer pod can reschedule (noetl/ops#424)".
+5. Submit and wait for the request to be approved; some requests are reviewed
+   rather than granted immediately.
+6. Afterwards, re-run the read-only check above and confirm the new limit. The
+   "no room for another node" alert clears up to 24 h after the daily-max
+   headroom is back above 100 GB.
+
+The policy documentation says explicitly: the fix is a quota increase, **not**
+deleting disks.
+
+## 2. Zone-f reschedule risk for the server and writer
+
+### The workloads
+
+Both are single-replica StatefulSets in namespace `noetl`:
+
+| pod | StatefulSet | PVCs (from the manifests) | requests (from the manifests) |
+| :-- | :-- | :-- | :-- |
+| `noetl-server-rust-embedded-0` | `sts/noetl-server-rust-embedded` (replicas 1) | `ehdb-embedded-noetl-server-rust-embedded-0` from `volumeClaimTemplates` (`standard-rwo`, 10Gi, RWO) | cpu 250m, memory 256Mi |
+| `noetl-cmdbus-writer-0` | `sts/noetl-cmdbus-writer` (replicas 1) | `noetl-cmdbus-writer-0-data`, `noetl-eventbus-writer-0-data`, `noetl-eventbus-kv-0-data` (static `claimName`, `premium-rwo`, RWO) | cpu 1, memory 1Gi |
+
+`sts/noetl-server-rust-embedded` is the sole serving control plane, and
+`replicas` must stay 1 (see the header of
+`ci/manifests/noetl/server-rust-embedded-sts-prod.yaml`). Restarting it means a
+gap in the server API.
+
+The 2026-12-09 investigation found the server PVC Bound, 10Gi, `standard-rwo`,
+with the PV's node affinity `topology.gke.io/zone=us-central1-f`, and the
+writer's PVCs Bound. A restart needs **no new disk**. But an RWO zonal volume
+can only be mounted in its zone, so a restarted server or writer pod **must**
+land on a node in `us-central1-f`.
+
+### The capacity picture (2026-12-09)
+
+- All 3 nodes were at ~99% memory requests (CPU 86–96%).
+- **Exactly one** of the 3 nodes was in zone f:
+  `gk3-...-85d4d190-ey2r`, which hosted the server, the writer and 28 other
+  pods — 30/32 pod slots, memory requests 99%, CPU 86%.
+- `noetl-worker-rust` and saqbit publisher pods had recently failed scheduling
+  with `Insufficient memory` / `Insufficient cpu`.
+
+**The failure shape.** When the server pod terminates, its request
+(256Mi / 250m) is freed on the zone-f node. If a Pending pod takes that freed
+capacity first, the server pod stays Pending until Autopilot adds another
+zone-f node — and the SSD quota allows only one extra node (section 1). If that
+scale-up is refused, the result is the 2026-10-21 shape: writer and server down
+for about 32 min. The writer pod frees 1Gi / 1 cpu when it terminates, which is
+a larger slot and so attractive to more Pending pods.
+
+## 3. Safe restart procedure (server and writer)
+
+Restarting either pod is a prod change: it needs the owner's OK for that
+restart. Everything in the pre-flight is read-only.
+
+### 3.1 Pre-flight (read-only)
+
+```bash
+# 1. Where the two pods run, and which nodes are in zone f:
+kubectl --context "$PROD" -n noetl get pods -o wide \
+  noetl-server-rust-embedded-0 noetl-cmdbus-writer-0
+kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
+
+# 2. Requested resources per node (look for the zone-f node; 2026-12-09: ~99% memory):
+for n in $(kubectl --context "$PROD" get nodes \
+    -l topology.kubernetes.io/zone=us-central1-f -o name); do
+  echo "== $n"; kubectl --context "$PROD" describe "$n" | sed -n '/Allocated resources/,/Events/p'
+done
+
+# 3. Pods already Pending anywhere (they are the ones that can take a freed slot):
+kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
+
+# 4. Recent scheduling failures:
+kubectl --context "$PROD" get events -A --field-selector=reason=FailedScheduling \
+  --sort-by=.lastTimestamp | tail -20
+
+# 5. PVC -> PV -> zone for the server and writer volumes:
+kubectl --context "$PROD" -n noetl get pvc -o wide
+kubectl --context "$PROD" get pv \
+  -o custom-columns='PV:.metadata.name,CLAIM:.spec.claimRef.name,SC:.spec.storageClassName,ZONE:.spec.nodeAffinity.required.nodeSelectorTerms[*].matchExpressions[*].values[*]'
+
+# 6. SSD quota (section 1): is there room for one spare node?
+gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
+  | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
+```
+
+**Go / no-go.** Proceed only if all of these hold; otherwise stop and raise it
+with the owner:
+
+- The zone-f node has enough free **requested** memory and CPU, plus a free pod
+  slot, to hold the pod being restarted **without** relying on the capacity the
+  pod frees when it terminates — or nothing is Pending that could use that
+  freed capacity. At the 2026-12-09 snapshot the zone-f node was at 99% memory
+  requests and 30/32 slots, so this condition did **not** hold by itself.
+- No pod is Pending for `Insufficient memory` / `Insufficient cpu`.
+- The SSD quota leaves room for at least one extra node (~100 GB), so a
+  zone-f scale-up could succeed if the pod does get stuck.
+- Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
+  and Ready, so you are not restarting one while the other is already down.
+
+Timing: the 2026-12-09 investigation noted that the
+`saqbit/playbooks/qaoa-maxcut` fan-out runs about every 30–35 min, and proposed
+doing restarts in the quietest window after such an execution finishes, and
+asking workload owners to pause non-critical saqbit/KEDA scale-out for about
+10 min. Both are coordination steps, not commands in this repo.
+
+### 3.2 Avoid a Pending pod taking the freed slot
+
+- Make sure the Pending list from pre-flight step 3 is empty before deleting
+  anything. A pod that is Pending because of resources is the one that can be
+  scheduled into the freed request.
+- Restart in a quiet window (above) so autoscaled workloads are not creating
+  new pods at the same moment.
+- Keep the restart short: watch the pod continuously (step 3.3) so a stuck
+  Pending pod is noticed within minutes, not after the 32-min precedent.
+
+### 3.3 Restart one StatefulSet at a time
+
+Delete only the single pod; the StatefulSet recreates it with the same name
+and re-attaches the same PVCs. Do **not** apply the StatefulSet manifests to
+restart (applying them is owner-gated and can carry unrelated drift; see their
+headers).
+
+```bash
+# Server first OR writer first — but never both at once.
+kubectl --context "$PROD" -n noetl delete pod noetl-server-rust-embedded-0
+kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 -o wide -w
+```
+
+Wait until the pod is `Running` and `Ready`, and on a `us-central1-f` node,
+then check it serves:
+
+```bash
+kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 \
+  -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName'
+kubectl --context "$PROD" -n noetl exec noetl-server-rust-embedded-0 -c noetl-server -- \
+  wget -qO- http://localhost:8082/api/health/ready
+kubectl --context "$PROD" -n noetl logs noetl-server-rust-embedded-0 -c noetl-server --tail=200 | grep -iE 'error|panic'
+```
+
+Only after the server is healthy, do the same for the writer:
+
+```bash
+kubectl --context "$PROD" -n noetl delete pod noetl-cmdbus-writer-0
+kubectl --context "$PROD" -n noetl get pod noetl-cmdbus-writer-0 -o wide -w
+kubectl --context "$PROD" -n noetl exec noetl-cmdbus-writer-0 -c noetl-worker -- \
+  wget -qO- http://localhost:9090/readyz
+```
+
+The writer's faces bind at different times after start; event claim has been
+measured binding minutes after the metrics port (see
+`ci/manifests/noetl/470-writer-readiness-apply.md`). Give it time before
+calling it stuck, but keep watching its scheduling state.
+
+If only one of the two needs a restart, restart only that one.
+
+### 3.4 If the pod stays Pending
+
+```bash
+kubectl --context "$PROD" -n noetl describe pod <pod> | sed -n '/Events/,$p'
+kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
+kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
+```
+
+Read the `FailedScheduling` message:
+
+- **`didn't match PersistentVolume's node affinity` / volume node affinity**:
+  the pod can only go to zone f. Check whether a zone-f node exists and has
+  room.
+- **`Insufficient memory` / `Insufficient cpu` / `Too many pods`**: the zone-f
+  node is full, possibly because another pod took the freed slot. Check which
+  pods are on the zone-f node now:
+  `kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName=<zone-f node>`.
+- **Scale-up failing / quota**: check the cluster-autoscaler visibility log
+  (`logName container.googleapis.com/cluster-autoscaler-visibility`, as the
+  quota-exceeded policy documentation says) and the SSD quota (section 1).
+
+Then:
+
+- Do **not** delete the pod again in a loop, do not delete PVCs or disks, and
+  do not restart the other StatefulSet.
+- Do not edit or remove the PDBs as a workaround; they are unrelated to a
+  directly deleted pod.
+- If a non-critical Pending or newly scheduled pod is holding the capacity,
+  report it to the owner; changing another workload's scale is an owner
+  decision.
+- If a zone-f node cannot be added because of the SSD quota, the fix is the
+  quota increase in section 1, which is an owner action. Escalate with the
+  describe output and the quota reading.
+- Record start and end times of the Pending period; the 2026-10-21 precedent
+  was about 32 min.
+
+## 4. What remains open
+
+noetl/ops#424 items 2 and 3 also ask for capacity itself: requesting the
+`us-central1` `SSD_TOTAL_GB` increase (for example to 1000 GB) and/or adding
+spare capacity in zone f, or spreading/limiting the workloads. Those are owner
+decisions; this runbook only documents the ceiling, the risk and the restart
+procedure.
