@@ -269,12 +269,18 @@ gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
 
 # 7. No unfinished StatefulSet rollout: deleting the pod recreates it from the
 #    current template, so a pending template change would turn a plain restart
-#    into an image/env rollout. The two revisions must be equal:
+#    into an image/env rollout. generation must equal observedGeneration
+#    (status is updated asynchronously), and the two revisions must be equal
+#    and equal to the running pod's controller-revision-hash:
 for s in noetl-server-rust-embedded noetl-cmdbus-writer; do
   kubectl --context "$PROD" -n noetl get sts "$s" \
-    -o jsonpath='{.metadata.name} current={.status.currentRevision} update={.status.updateRevision}{"\n"}'
+    -o jsonpath='{.metadata.name} generation={.metadata.generation} observed={.status.observedGeneration} current={.status.currentRevision} update={.status.updateRevision}{"\n"}'
   kubectl --context "$PROD" -n noetl get sts "$s" \
     -o jsonpath='{.metadata.name} image={.spec.template.spec.containers[0].image}{"\n"}'
+done
+for pod in noetl-server-rust-embedded-0 noetl-cmdbus-writer-0; do
+  kubectl --context "$PROD" -n noetl get pod "$pod" \
+    -o jsonpath='{.metadata.name} revision={.metadata.labels.controller-revision-hash}{"\n"}'
 done
 ```
 
@@ -308,7 +314,9 @@ with the owner:
   the freed slot just like a scaled-out pod.
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
   zone-f scale-up could succeed if the pod does get stuck.
-- For both StatefulSets, `currentRevision` equals `updateRevision` (pre-flight step 7);
+- For both StatefulSets, `metadata.generation` equals `status.observedGeneration`,
+  `currentRevision` equals `updateRevision`, and both equal the running pod's
+  `controller-revision-hash` label (pre-flight step 7);
   otherwise deleting the pod applies a pending template change.
 - Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
   and Ready, so you are not restarting one while the other is already down.
@@ -448,7 +456,7 @@ PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the curr
   if [ "$up" != 1 ] || ! kill -0 "$PF_PID" 2>/dev/null; then
     echo "prod port-forward did not come up - aborting"; kill "$PF_PID" 2>/dev/null; exit 1
   fi
-  ci/prod-smoke/server_smoke.sh after-restart; rc=$?
+  S=http://127.0.0.1:18082 ci/prod-smoke/server_smoke.sh after-restart; rc=$?
   kill "$PF_PID" 2>/dev/null; wait "$PF_PID" 2>/dev/null
   echo "smoke exit status: $rc"
   exit "$rc"
