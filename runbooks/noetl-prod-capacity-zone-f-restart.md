@@ -64,7 +64,7 @@ So the quota holds at most **4** nodes with the current PVCs: the 3-node
 steady state plus exactly one spare node. A 5th node does not fit.
 
 **Why the alert opens.** The explanation recorded in noetl/ops#424 is that
-usage briefly crosses the threshold when the autoscaler adds a 4th node:
+the daily-max usage crosses the threshold when the autoscaler adds a 4th node:
 381 + ~100 = 481 GB, leaving 19 GB of headroom, below the 100 GB threshold.
 (The 4th node is inferred from the alert and the arithmetic; the investigation
 itself observed 3 nodes.) At 481 GB the headroom is less than one boot disk,
@@ -382,6 +382,9 @@ buses:
   fi
   kubectl --context "$PROD" -n noetl port-forward svc/noetl-server-rust 18082:8082 &
   PF_PID=$!
+  # Clean up the tunnel on any exit, including Ctrl-C or an error.
+  trap 'kill "$PF_PID" 2>/dev/null' EXIT
+  trap 'exit 130' INT TERM
   up=0
   for i in $(seq 1 30); do
     kill -0 "$PF_PID" 2>/dev/null || break
@@ -403,10 +406,12 @@ real prod executions, including an `openai`-backed travel planner run, so
 include it in the
 owner's OK for the restart. It runs `shastaranch/concierge/turn` and
 `muno/playbooks/itinerary-planner`. Another runbook
-(`runbooks/noetl-ehdb-durability-window.md`) warns that a stale local
-port-forward can route a check to the wrong cluster; confirm nothing else is
-already listening on 18082 before
-starting it.
+(`runbooks/noetl-ehdb-durability-window.md`) says to use `exec`, **not**
+`kubectl port-forward`, because port-forward fails open and a bound local
+port can route a check to the wrong cluster. The smoke script talks to
+`127.0.0.1:18082`, so this step does use a port-forward, against that
+advice; the occupied-port abort, the check that the new forward is alive, and
+the cleanup trap above are there to keep it from reaching another cluster.
 
 (`curl`/`wget` are recorded as absent from the NoETL images in the #470
 document, while other runbooks use `wget` inside these containers; this
