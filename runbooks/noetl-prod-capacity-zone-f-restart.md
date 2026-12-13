@@ -82,10 +82,19 @@ came within one boot disk of the limit.
 
 ### Precedent: 2026-10-21
 
-From the policy documentation: on 2026-10-21 the autoscaler drained the node
-that held the writer and server (their RWO volumes are in zone f) while every
-scale-up failed with `scale.up.error.quota.exceeded`. Writer and server were
-down for about 32 min until the old node was finally deleted. Usage that day
+On 2026-10-21 the autoscaler drained the node that held the writer and server
+(their RWO volumes are in zone f). Writer and server were down for about
+32 min until the old node was finally deleted. The policy documentation
+describes this as happening while every scale-up failed with
+`scale.up.error.quota.exceeded`. The later root-cause correction in
+[noetl/ai-meta#497](https://github.com/noetl/ai-meta/issues/497) found that
+the first zone-f scale-up had succeeded and the replacement pods were already
+scheduled on the new zone-f node, but their RWO disks stayed attached to the
+draining node until it was deleted; the quota refusals were for additional
+nodes, and a quota increase would not by itself have prevented that outage.
+The PDBs below address the drain. The quota still matters for the different
+case in section 2, where a restarted pod cannot fit on the existing zone-f
+node and needs a new one. Usage that day
 was 4 nodes × 100 + 81 GB of PVCs = 481 / 500. The companion alert
 `NoETL capacity: a GCE quota-exceeded refusal on regional SSD` fired about 40
 times between 2026-10-06 and 2026-10-21; at 2026-10-21 09:31Z the refused
@@ -210,6 +219,7 @@ OK should cover that dispatch gap, not only the scheduling risk.
 ### 3.1 Pre-flight (read-only)
 
 ```bash
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 # 1. Where the two pods run, and which nodes are in zone f:
 kubectl --context "$PROD" -n noetl get pods -o wide \
   noetl-server-rust-embedded-0 noetl-cmdbus-writer-0
@@ -258,7 +268,8 @@ gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
 **Go / no-go.** Proceed only if all of these hold; otherwise stop and raise it
 with the owner:
 
-- The zone-f node has enough free **requested** memory and CPU, plus a free pod
+- The zone-f node has enough free **requested** memory, CPU and ephemeral
+  storage (both pods request `ephemeral-storage: 1Gi`), plus a free pod
   slot, to hold the pod being restarted **without** relying on the capacity the
   pod frees when it terminates. An empty Pending list is **not** a substitute:
   it reserves nothing, and a new pod (for example from the qaoa-maxcut fan-out
@@ -314,6 +325,7 @@ and a watch on the exact name started afterwards can exit with `NotFound`
 before the replacement exists):
 
 ```bash
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 # Terminal 2, started first:
 kubectl --context "$PROD" -n noetl get pods -l app=noetl-server-rust-embedded -o wide -w
 
@@ -326,6 +338,7 @@ Wait until the pod is `Running` and `Ready`, and on a `us-central1-f` node,
 then check it serves:
 
 ```bash
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 \
   -o custom-columns='NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName'
 # The server's readinessProbe is HTTP GET /api/health/ready on 8082, so
@@ -339,6 +352,7 @@ If the writer also needs a restart, do it only after the restarted pod above
 is healthy and verified:
 
 ```bash
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 # Terminal 2, started first:
 kubectl --context "$PROD" -n noetl get pods -l app=noetl-cmdbus-writer -o wide -w
 
@@ -394,6 +408,7 @@ waits for them to complete, exercising dispatch through the command and event
 buses:
 
 ```bash
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 # A separate terminal (Terminal 2 is busy with the watch), from the ops repo root.
 # Runs in a subshell so an abort does not close your terminal.
 # The smoke expects the server at 127.0.0.1:18082.
@@ -438,7 +453,8 @@ the cleanup trap above are there to keep it from reaching another cluster.
 ### 3.5 If the pod stays Pending
 
 ```bash
-# POD = the restarted pod that is Pending, e.g. noetl-server-rust-embedded-0
+PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
+POD=noetl-server-rust-embedded-0   # or noetl-cmdbus-writer-0
 kubectl --context "$PROD" -n noetl describe pod "$POD" | sed -n '/Events/,$p'
 kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
 kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
@@ -452,8 +468,16 @@ Read the `FailedScheduling` message:
 - **`Insufficient memory` / `Insufficient cpu` / `Too many pods`**: the zone-f
   node is full, possibly because another pod took the freed slot. Check which
   pods are on the zone-f node now:
-  `kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName="$ZONE_F_NODE"`,
-  with `ZONE_F_NODE` set to the zone-f node name from `kubectl get nodes -L topology.kubernetes.io/zone`.
+
+
+  ```bash
+  PROD=noetl-prod
+  ZONE_F_NODE=<zone-f node name from: kubectl get nodes -L topology.kubernetes.io/zone>
+  kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName="$ZONE_F_NODE"
+  ```
+
+  Replace the placeholder before running: `<...>` is parsed by bash as a
+  redirection.
 - **Scale-up failing / quota**: check the cluster-autoscaler visibility log
   (`logName container.googleapis.com/cluster-autoscaler-visibility`, as the
   quota-exceeded policy documentation says) and the SSD quota (section 1).
