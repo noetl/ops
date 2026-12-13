@@ -98,7 +98,8 @@ node and needs a new one. Usage that day
 was 4 nodes × 100 + 81 GB of PVCs = 481 / 500. The companion alert
 `NoETL capacity: a GCE quota-exceeded refusal on regional SSD` fired about 40
 times between 2026-10-06 and 2026-10-21; at 2026-10-21 09:31Z the refused
-scale-up was for the writer and server pods.
+scale-up was for the writer and server pods (that policy text predates the
+#497 correction above).
 
 The PDBs in `ci/manifests/noetl/writer-server-pdb-prod.yaml`
 (`maxUnavailable: 0` for `noetl-cmdbus-writer` and
@@ -109,6 +110,7 @@ deleted directly (for example by a StatefulSet roll or `kubectl delete pod`).
 ### Read-only checks
 
 ```bash
+PROJECT=shastaratech-noetl-prod
 # Instant quota reading (limit and usage) for the region:
 gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
   | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
@@ -219,6 +221,7 @@ OK should cover that dispatch gap, not only the scheduling risk.
 ### 3.1 Pre-flight (read-only)
 
 ```bash
+PROJECT=shastaratech-noetl-prod
 PROD=noetl-prod   # set in every terminal; an empty $PROD falls back to the current context
 # 1. Where the two pods run, and which nodes are in zone f:
 kubectl --context "$PROD" -n noetl get pods -o wide \
@@ -263,7 +266,20 @@ kubectl --context "$PROD" get pv \
 # 6. SSD quota (section 1): is there room for one spare node?
 gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
   | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
+
+# 7. No unfinished StatefulSet rollout: deleting the pod recreates it from the
+#    current template, so a pending template change would turn a plain restart
+#    into an image/env rollout. The two revisions must be equal:
+for s in noetl-server-rust-embedded noetl-cmdbus-writer; do
+  kubectl --context "$PROD" -n noetl get sts "$s" \
+    -o jsonpath="{.metadata.name} current={.status.currentRevision} update={.status.updateRevision}{"\n"}"
+  kubectl --context "$PROD" -n noetl get sts "$s" \
+    -o jsonpath="{.metadata.name} image={.spec.template.spec.containers[0].image}{"\n"}"
+done
 ```
+
+Record the image digests from step 7 as the rollback reference before
+restarting.
 
 **Go / no-go.** Proceed only if all of these hold; otherwise stop and raise it
 with the owner:
@@ -292,6 +308,8 @@ with the owner:
   the freed slot just like a scaled-out pod.
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
   zone-f scale-up could succeed if the pod does get stuck.
+- For both StatefulSets, `currentRevision` equals `updateRevision` (pre-flight step 7);
+  otherwise deleting the pod applies a pending template change.
 - Both `noetl-server-rust-embedded-0` and `noetl-cmdbus-writer-0` are Running
   and Ready, so you are not restarting one while the other is already down.
 
@@ -472,7 +490,7 @@ Read the `FailedScheduling` message:
 
   ```bash
   PROD=noetl-prod
-  ZONE_F_NODE=<zone-f node name from: kubectl get nodes -L topology.kubernetes.io/zone>
+  ZONE_F_NODE=<zone-f node name from: kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone>
   kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName="$ZONE_F_NODE"
   ```
 
