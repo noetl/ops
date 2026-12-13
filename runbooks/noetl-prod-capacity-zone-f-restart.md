@@ -272,9 +272,9 @@ gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
 #    into an image/env rollout. The two revisions must be equal:
 for s in noetl-server-rust-embedded noetl-cmdbus-writer; do
   kubectl --context "$PROD" -n noetl get sts "$s" \
-    -o jsonpath="{.metadata.name} current={.status.currentRevision} update={.status.updateRevision}{"\n"}"
+    -o jsonpath='{.metadata.name} current={.status.currentRevision} update={.status.updateRevision}{"\n"}'
   kubectl --context "$PROD" -n noetl get sts "$s" \
-    -o jsonpath="{.metadata.name} image={.spec.template.spec.containers[0].image}{"\n"}"
+    -o jsonpath='{.metadata.name} image={.spec.template.spec.containers[0].image}{"\n"}'
 done
 ```
 
@@ -490,12 +490,11 @@ Read the `FailedScheduling` message:
 
   ```bash
   PROD=noetl-prod
-  ZONE_F_NODE=<zone-f node name from: kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone>
+  ZONE_F_NODE=REPLACE_WITH_ZONE_F_NODE_NAME   # from: kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
   kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName="$ZONE_F_NODE"
   ```
 
-  Replace the placeholder before running: `<...>` is parsed by bash as a
-  redirection.
+  Replace `REPLACE_WITH_ZONE_F_NODE_NAME` with the actual zone-f node name before running.
 - **Scale-up failing / quota**: check the cluster-autoscaler visibility log
   (`logName container.googleapis.com/cluster-autoscaler-visibility`, as the
   quota-exceeded policy documentation says) and the SSD quota (section 1).
