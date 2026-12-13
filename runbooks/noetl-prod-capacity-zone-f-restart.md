@@ -49,9 +49,11 @@ allocation, almost always an autoscaler node add, was actually refused.
 | **Usage / limit** | **381 / 500** |
 
 The investigation gives the breakdown as "3 autopilot nodes x ~100 GB boot +
-PVCs 10+10+10+50" and the usage as 381 / 500; ~300 + 80 accounts for 380 of
-the 381 GB, the difference being rounding in the approximate boot-disk size
-(on 2026-10-21 the PVCs totalled 81 GB).
+PVCs 10+10+10+50" and the usage as 381 / 500. ~300 + 80 accounts for 380 of
+the 381 GB; the remaining 1 GB is not itemised in the evidence. The storage
+alert documentation lists a 5th prod PVC, `signal-mesh-store` (see section
+2), and the PVCs totalled 81 GB on 2026-10-21, so check the disk list below
+rather than assuming where the extra GB sits.
 
 So at 3 nodes there were 119 GB free:
 
@@ -68,13 +70,11 @@ usage briefly crosses the threshold when the autoscaler adds a 4th node:
 itself observed 3 nodes.) At 481 GB the headroom is less than one boot disk,
 so the autoscaler cannot add another node while usage stays there.
 
-On 2026-12-09 the investigation (read-only, run ~10:48–11:05 AM PT) recorded
-"earlier pairs 9:17/9:20, 10:17..." AM PT and "ALERT Dec 9 10:22 AM PT ...
-still open at 10:22 AM PT" in noetl/ops#424. The daily-max
-window is designed to keep a peak for up to 24 h, so a resolve after only a
-few minutes is not explained by the window alone; the cause of the short
-resolves was not investigated. Whatever the mechanism, each opening means the
-daily-max usage came within one boot disk of the limit.
+noetl/ops#424 records that the alert opened and resolved repeatedly, for
+example at 9:17, 10:17 and 10:22 AM PT on 2026-12-09. The pattern of
+resolves between those openings was not analysed in the evidence, and this
+runbook does not explain it. Each opening means the daily-max usage came
+within one boot disk of the limit.
 
 ### Precedent: 2026-10-21
 
@@ -101,10 +101,11 @@ gcloud compute regions describe us-central1 --project "$PROJECT" --format=json \
   | jq '.quotas[] | select(.metric=="SSD_TOTAL_GB")'
 
 # Which disks make up the usage (check before growing any PVC).
-# Lists every zone/region; keep only zones starting with us-central1 and
-# types pd-balanced / pd-ssd, which are what count against SSD_TOTAL_GB:
+# Zonal disks in us-central1-* zones and regional disks in region us-central1,
+# of types pd-balanced / pd-ssd (what counts against SSD_TOTAL_GB):
 gcloud compute disks list --project "$PROJECT" \
-  --format='table(name,sizeGb,type.basename(),zone.basename(),status)'
+  --filter='(zone~us-central1 OR region~us-central1) AND (type~pd-balanced OR type~pd-ssd)' \
+  --format='table(name,sizeGb,type.basename(),zone.basename(),region.basename(),status)'
 ```
 
 The alert evaluates the daily max of the Cloud Monitoring quota metrics. The
@@ -185,8 +186,9 @@ breakdown does not mention separately.
 (256Mi / 250m) is freed on the zone-f node. If a Pending pod takes that freed
 capacity first, the server pod stays Pending until Autopilot adds another
 zone-f node — and the SSD quota allows only one extra node (section 1). If that
-scale-up is refused, the result is the 2026-10-21 shape: writer and server down
-for about 32 min. The writer pod frees 1Gi / 1 cpu when it terminates, which is
+scale-up is refused, the restarted pod stays Pending; the similar 2026-10-21
+precedent, where the shared node itself was drained, left writer and server
+down for about 32 min. The writer pod frees 1Gi / 1 cpu when it terminates, which is
 a larger slot and so attractive to more Pending pods.
 
 ## 3. Safe restart procedure (server and writer)
@@ -241,8 +243,10 @@ with the owner:
   it reserves nothing, and a new pod (for example from the qaoa-maxcut fan-out
   or a KEDA scale-out) can appear after the check and take the freed slot. If
   the zone-f node has no such spare room, proceed only if the owner has
-  arranged an enforced pause of scale-out for the restart window, or has
-  accepted the risk explicitly. At the 2026-12-09 snapshot the zone-f node was
+  arranged an enforced pause of scale-out for the restart window. An owner OK
+  for the restart alone does not create headroom; restarting without spare
+  zone-f room and without that pause is outside this safe procedure and is a
+  separate break-glass decision for the owner. At the 2026-12-09 snapshot the zone-f node was
   at 99% memory requests and 30/32 slots, so this condition did **not** hold.
 - No pod is Pending, for any reason (pre-flight step 3).
 - The SSD quota leaves room for at least one extra node (~100 GB), so a
@@ -283,7 +287,8 @@ before the replacement exists):
 # Terminal 2, started first:
 kubectl --context "$PROD" -n noetl get pods -l app=noetl-server-rust-embedded -o wide -w
 
-# Terminal 1 — server first OR writer first, but never both at once:
+# Terminal 1 — restart only the StatefulSet that needs it; if both do,
+# finish and verify one before starting the other:
 kubectl --context "$PROD" -n noetl delete pod noetl-server-rust-embedded-0
 ```
 
@@ -300,7 +305,8 @@ kubectl --context "$PROD" -n noetl get pod noetl-server-rust-embedded-0 \
 kubectl --context "$PROD" -n noetl logs noetl-server-rust-embedded-0 -c noetl-server --tail=200 | grep -iE 'error|panic'
 ```
 
-Only after the server is healthy, do the same for the writer:
+If the writer also needs a restart, do it only after the restarted pod above
+is healthy and verified:
 
 ```bash
 # Terminal 2, started first:
@@ -334,18 +340,37 @@ writer serves: in noetl/ai-meta#469 the writer accepted TCP and never sent
 HTTP headers for over a day while the pod read Ready, `restarts=0`, every
 listener logged "up", and there were zero ERROR lines (see the staged-probe
 comment in `cmdbus-writer-statefulset-prod.yaml`). Finish with a functional
-check: run the prod smoke (`ci/prod-smoke/server_smoke.sh`, which starts
-playbooks through the server and waits for them to complete) and confirm the
-executions reach `COMPLETED`, which exercises dispatch through the command
-and event buses. The smoke starts real executions, so include it in the
-owner's OK for the restart.
+check with the prod smoke, which starts playbooks through the server and
+waits for them to complete, exercising dispatch through the command and event
+buses:
+
+```bash
+# Terminal 2 (the smoke expects the server at 127.0.0.1:18082):
+kubectl --context "$PROD" -n noetl port-forward svc/noetl-server-rust 18082:8082 &
+PF_PID=$!
+ci/prod-smoke/server_smoke.sh after-restart
+kill "$PF_PID"
+```
+
+Expect every line to start with `ok` and exit status 0. The smoke starts
+real prod executions, including an `openai`-backed travel planner run, so
+include it in the owner's OK for the restart. Another runbook
+(`runbooks/noetl-ehdb-durability-window.md`) warns that a stale local
+port-forward can route a check to the wrong cluster; confirm nothing else is
+already listening on 18082 (`lsof -nP -iTCP:18082 -sTCP:LISTEN`) before
+starting it.
 
 (`curl`/`wget` are recorded as absent from the NoETL images in the #470
 document, while other runbooks use `wget` inside these containers; this
 runbook therefore verifies with pod status and logs rather than an in-container
 HTTP client.)
 
-If only one of the two needs a restart, restart only that one.
+If only one of the two needs a restart, restart only that one. The writer has
+previously looped fatally on restart (noted in
+`ci/manifests/noetl/470-writer-readiness-apply.md`, which records a clean
+restart on 2026-10-16); if the restarted writer pod keeps restarting
+(`RESTARTS` climbing, `CrashLoopBackOff`), stop and escalate to the owner
+with the pod's logs rather than deleting it again.
 
 ### 3.4 If the pod stays Pending
 
