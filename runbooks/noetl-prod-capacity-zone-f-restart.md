@@ -11,10 +11,12 @@ policy or the cluster by itself.
 > changes. Re-run the read-only checks in this runbook before acting on them;
 > do not treat them as constants.
 
-Prod context used below:
+Prod context used below. On the Mac Studio the prod context is named
+`noetl-prod`; check yours with `kubectl config get-contexts` and substitute
+if it differs:
 
 ```bash
-PROD=gke_shastaratech-noetl-prod_us-central1_noetl-prod-autopilot
+PROD=noetl-prod
 PROJECT=shastaratech-noetl-prod
 ```
 
@@ -367,8 +369,27 @@ Ready, `restarts=0` and "listener up" log lines are still not proof that the
 writer serves: in noetl/ai-meta#469 the writer accepted TCP and never sent
 HTTP headers for over a day while the pod read Ready, `restarts=0`, every
 listener logged "up", and there were zero ERROR lines (see the staged-probe
-comment in `cmdbus-writer-statefulset-prod.yaml`). Finish with a functional
-check with the prod smoke, which starts playbooks through the server and
+comment in `cmdbus-writer-statefulset-prod.yaml`).
+
+(`curl`/`wget` are recorded as absent from the NoETL images in the #470
+document, while other runbooks use `wget` inside these containers; this
+runbook therefore verifies with pod status and logs rather than an in-container
+HTTP client.)
+
+If only one of the two needs a restart, restart only that one. The writer has
+previously looped fatally on restart (noted in
+`ci/manifests/noetl/470-writer-readiness-apply.md`, which records a clean
+restart on 2026-10-16); if the restarted writer pod keeps restarting
+(`RESTARTS` climbing, `CrashLoopBackOff`), stop and escalate to the owner
+with the pod's logs rather than deleting it again.
+
+### 3.4 Functional check after either restart
+
+Run this after whichever pod was restarted, including a server-only
+restart (the interop-config README likewise runs the smokes after each
+server restart).
+
+Run a functional check with the prod smoke, which starts playbooks through the server and
 waits for them to complete, exercising dispatch through the command and event
 buses:
 
@@ -413,22 +434,12 @@ port can route a check to the wrong cluster. The smoke script talks to
 advice; the occupied-port abort, the check that the new forward is alive, and
 the cleanup trap above are there to keep it from reaching another cluster.
 
-(`curl`/`wget` are recorded as absent from the NoETL images in the #470
-document, while other runbooks use `wget` inside these containers; this
-runbook therefore verifies with pod status and logs rather than an in-container
-HTTP client.)
 
-If only one of the two needs a restart, restart only that one. The writer has
-previously looped fatally on restart (noted in
-`ci/manifests/noetl/470-writer-readiness-apply.md`, which records a clean
-restart on 2026-10-16); if the restarted writer pod keeps restarting
-(`RESTARTS` climbing, `CrashLoopBackOff`), stop and escalate to the owner
-with the pod's logs rather than deleting it again.
-
-### 3.4 If the pod stays Pending
+### 3.5 If the pod stays Pending
 
 ```bash
-kubectl --context "$PROD" -n noetl describe pod <pod> | sed -n '/Events/,$p'
+# POD = the restarted pod that is Pending, e.g. noetl-server-rust-embedded-0
+kubectl --context "$PROD" -n noetl describe pod "$POD" | sed -n '/Events/,$p'
 kubectl --context "$PROD" get pods -A --field-selector=status.phase=Pending -o wide
 kubectl --context "$PROD" get nodes -L topology.kubernetes.io/zone
 ```
@@ -441,7 +452,8 @@ Read the `FailedScheduling` message:
 - **`Insufficient memory` / `Insufficient cpu` / `Too many pods`**: the zone-f
   node is full, possibly because another pod took the freed slot. Check which
   pods are on the zone-f node now:
-  `kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName=<zone-f node>`.
+  `kubectl --context "$PROD" get pods -A -o wide --field-selector=spec.nodeName="$ZONE_F_NODE"`,
+  with `ZONE_F_NODE` set to the zone-f node name from `kubectl get nodes -L topology.kubernetes.io/zone`.
 - **Scale-up failing / quota**: check the cluster-autoscaler visibility log
   (`logName container.googleapis.com/cluster-autoscaler-visibility`, as the
   quota-exceeded policy documentation says) and the SSD quota (section 1).
