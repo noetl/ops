@@ -122,7 +122,7 @@ kubectl --context "$CTX" -n noetl exec noetl-cmdbus-writer-0 -- \
 # The projection series must be PRESENT at 0. Absent means the server predates
 # #265 — prometheus prunes empty families, so absent and zero are different
 # answers and only one of them means "ready".
-kubectl --context "$CTX" -n noetl exec deploy/noetl-server-rust -- \
+kubectl --context "$CTX" -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- \
   sh -c 'wget -q -O - http://127.0.0.1:8082/metrics' \
   | grep -E '^noetl_ehdb_projection_(read|mirror|snapshot_gate)_total' | head -20
 ```
@@ -131,6 +131,12 @@ kubectl --context "$CTX" -n noetl exec deploy/noetl-server-rust -- \
 
 Server only. The worker's `NOETL_EHDB_PROJECTION=shadow` and tier-service
 address are already in place.
+
+⚠ The `set env` / `rollout` commands in §3, §5, §6 and their rollbacks still
+name `deploy/noetl-server-rust`, which is pinned to `replicas: 0` in prod. The
+serving workload is `statefulset/noetl-server-rust-embedded` (container
+`noetl-server`). Fixing these write commands is left for a follow-up; do not
+run them as written against prod.
 
 ```bash
 kubectl --context "$CTX" -n noetl set env deploy/noetl-server-rust \
@@ -152,7 +158,7 @@ rolling back is always available and always correct.
 
 **Watch for 30 minutes:**
 ```bash
-kubectl --context "$CTX" -n noetl exec deploy/noetl-server-rust -- \
+kubectl --context "$CTX" -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- \
   sh -c 'wget -q -O - http://127.0.0.1:8082/metrics' \
   | grep -E 'noetl_ehdb_projection_mirror_total|noetl_ehdb_projection_snapshot_gate_total'
 ```
@@ -161,16 +167,59 @@ kubectl --context "$CTX" -n noetl exec deploy/noetl-server-rust -- \
   rolled far enough to accept the POST. The tier is silently empty; fix before
   reading anything else.
 - **`snapshot_gate_total` is the one to actually watch.** It has never been
-  observed moving end-to-end — kind could not reach it. If `written` stays 0
-  while the others climb, the incumbent is writing no snapshots at all and every
-  parity number below is about an empty population.
+  observed moving end-to-end — kind could not reach it. On a server **before**
+  [noetl/server#665](https://github.com/noetl/server/pull/665): if `written`
+  stays 0 while the others climb, the incumbent is writing no snapshots at all
+  and every parity number below is about an empty population. On a server
+  **with** #665, `written` can legitimately stay 0 for a long time while
+  `skipped_interval` climbs, because on a settled gate pass executions with
+  fewer than 500 events since their last snapshot are not snapshotted (the
+  earlier checks take precedence: `skipped_projector_owns`, then
+  `skipped_unsettled` when `total != applied_count`; after the interval check,
+  `skipped_no_state` when there is no folded state to write). That alone is
+  not a fault.
+  See the "Expected drop after #665" note under **Coverage** in §4 step C2
+  below. A long run of 0 `written` is suspicious only if it spans gate passes
+  that were **settled**, **not projector-owned** and **had state present**,
+  for executions with **≥ 500 events since their persisted snapshot**; a
+  long-running execution alone is not enough (it may be unsettled,
+  projector-owned or stateless, which yield `skipped_unsettled`,
+  `skipped_projector_owns` or `skipped_no_state` instead). Diagnose by reading
+  the individual gate outcome counters (`skipped_projector_owns`,
+  `skipped_unsettled`, `skipped_interval`, `skipped_no_state`, `written`),
+  not the ratio.
 
 ## 4. Step C2 — soak. Measurement, no go needed.
 
 Minimum **7 days**, or until all three are answerable:
 
-1. **Coverage** — `written / sum(snapshot_gate_total)`. If this is near zero,
-   the soak has not started, whatever the divergence count says.
+1. **Coverage** — `written / sum(snapshot_gate_total)`. On a server **before**
+   [noetl/server#665](https://github.com/noetl/server/pull/665), a ratio near
+   zero means the soak has not started, whatever the divergence count says.
+   On a server **with** #665 the ratio is no longer that test (see below): the
+   soak has started if the absolute
+   `snapshot_gate_total{outcome="written"}` count is above 0 **and rising**.
+
+   ⚠ **Expected drop after #665.** Once #665 ships, the snapshot gate compares
+   event **counts** instead of snowflake-id differences. On a settled gate pass,
+   an execution that has applied **fewer than 500 events since its last
+   snapshot** (the base is the `applied_count` of the last persisted snapshot,
+   0 if there is none) reports `skipped_interval`. The earlier checks take
+   precedence, whatever the event count: `skipped_projector_owns` (when the
+   projector owns the snapshot), then `skipped_unsettled` (when
+   `total != applied_count`). When most executions are short,
+   `written / sum(snapshot_gate_total)` then **drops by design**, and can be
+   legitimately near zero. That is not a regression. Compare coverage only
+   within one server version, and re-take the baseline after #665 rolls.
+
+   #665 also shrinks the **population offered to the projection tier**: fewer
+   short executions get a snapshot, so the denominators in (2) below
+   (`crossstore_events_compared_total{tier="projection"}`, and with it the
+   population the divergence count is drawn from) shrink too. A lower
+   divergence count after #665 is not by itself evidence of better parity;
+   compare it against the compared count from the same server version.
+
+   No alert or threshold changes with this (noetl/ops#427).
 2. **Divergence** — `crossstore_divergence_total{tier="projection"}` at 0 with
    `crossstore_events_compared_total{tier="projection"}` non-trivial.
 3. **Controls** — `projection_control_total{result="unexpected"}` at 0 **and**
@@ -194,10 +243,11 @@ behaviour, not a failure.
 
 Confirm it armed rather than refused:
 ```bash
-kubectl --context "$CTX" -n noetl exec deploy/noetl-server-rust -- \
+kubectl --context "$CTX" -n noetl exec statefulset/noetl-server-rust-embedded -c noetl-server -- \
   sh -c 'wget -q -O - http://127.0.0.1:8082/metrics' \
   | grep -E 'projection_mirror_async_enabled|projection_parity_lag_tolerance'
-kubectl --context "$CTX" -n noetl logs deploy/noetl-server-rust --tail=200 \
+kubectl --context "$CTX" -n noetl logs statefulset/noetl-server-rust-embedded -c noetl-server --tail=200 \
+  | sed 's/\x1b\[[0-9;]*m//g' \
   | grep -E 'projection mirror queue (ARMED|REFUSING)'
 ```
 
