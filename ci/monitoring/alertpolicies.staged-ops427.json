@@ -1,0 +1,66 @@
+{
+  "_comment": [
+    "STAGED, NOT APPLIED. noetl/ops#427.",
+    "",
+    "This file is NOT read by apply-alertpolicies.sh, which reads only",
+    "ci/monitoring/alertpolicies.json. A full or a partial (--only) apply can",
+    "therefore not create these policies in prod. Keeping them out of",
+    "alertpolicies.json is the gate, not an oversight.",
+    "",
+    "GATED ON, all of:",
+    "  1. noetl/server#664 MERGED, and a server build that carries it RUNNING in",
+    "     prod (StatefulSet noetl-server-rust-embedded). Before that the series",
+    "     below do not exist: the two sweep-gap counters and the",
+    "     noetl_ehdb_eventlog_mirror_total{outcome=\"unverified\"} label are new in",
+    "     #664. A policy on an absent series never fires, which would look healthy.",
+    "  2. Thresholds RE-SET FROM A BASELINE measured on prod after #664 is live.",
+    "     Every threshold below is PROVISIONAL and says so in its documentation.",
+    "",
+    "PROMOTION: move the policies below, unchanged in shape, into the `policies`",
+    "list of ci/monitoring/alertpolicies.json in a follow-up PR (with the",
+    "baselined thresholds and the PROVISIONAL / STAGED wording removed), then",
+    "apply ONLY with the owner's OK: `./ci/monitoring/apply-alertpolicies.sh",
+    "--dry-run --only 'NoETL EHDB: (mirror repair sweep|event-log mirror deliveries)'`",
+    "first, then the same without --dry-run.",
+    "",
+    "Same per-policy keys as alertpolicies.json; promotion moves only the",
+    "`policies` entries (the live file's top-level keys stay as they are).",
+    "Validate with the merged-copy check: ci/monitoring/README.md, section",
+    "\"Merged-copy check\" (the one copy of the script and its explanation).",
+    "",
+    "Runbook: runbooks/noetl-ehdb-mirror-sweep-gaps.md"
+  ],
+  "project": "shastaratech-noetl-prod",
+  "notificationChannels": [
+    "projects/shastaratech-noetl-prod/notificationChannels/8780236184765331124"
+  ],
+  "policies": [
+    {
+      "displayName": "NoETL EHDB: mirror repair sweep keeps finding event-log tier gaps",
+      "query": "sum by (cluster, namespace, pod) (increase(noetl_ehdb_mirror_repair_gaps_detected_total[30m])) > 5",
+      "duration": "3600s",
+      "evaluationInterval": "60s",
+      "severity": "WARNING",
+      "priority": "p3",
+      "documentation": "⚠ STAGED, NOT APPLIED (noetl/ops#427): lives in ci/monitoring/alertpolicies.staged-ops427.json, which apply-alertpolicies.sh does not read. Gated on noetl/server#664 merged AND running in prod, and on the threshold being re-set from a prod baseline.\n\nWHAT IT MEANS: the background mirror repair sweep keeps finding executions whose event-log tier copy is missing events that `noetl.event` has. `noetl_ehdb_mirror_repair_gaps_detected_total` is +1 per sweep candidate per pass whose pre-repair check found at least one repairable missing event (sweep only; currently known oversize ids and the operator repair endpoint excluded; after a server restart one pass may count an oversize id). These are OBSERVATIONS PER SWEEP PASS, not incidents: a gap the repair does not close is counted again on each pass that selects it (normally about 15 passes per 30 min). Either the emit path keeps losing events (the #651 shape) or the repair is not closing them. Sweep coverage caveat: a gap is counted only while its execution is a sweep candidate (at most 25 per pass: hints, then the newest execution ids with events in the 180 min lookback), so a stuck gap can drop out and never fire this; zero detections means \"not observed\".\n\nTHRESHOLD (PROVISIONAL): > 5 in 30 min, held 60 min, from the sweep arithmetic, not data. Re-set from a prod baseline once #664 runs; the approximate crossing times are in the runbook.\n\nSETTLE WINDOW: `increase(...[30m])` must stay above 5 continuously for 3600s, and that stretch includes the trailing tail of the 30m range vector: the increase stays above 5 for up to ~30 min after detections stop arriving. So a burst shorter than ~30 min cannot fire it, roughly 30+ minutes of arrivals can be enough, and the page can arrive up to ~30 min after detections have stopped. A page does not prove it is still happening: read the raw counter (runbook Triage steps 1 and 3).\n\nSEVERITY: WARNING / p3. `noetl.event` is intact and the sweep re-sends from it; no other policy is a guaranteed backstop for sweep-found gaps.\n\nFIRST CHECK: runbook Triage (read-only; never call the repair endpoint to diagnose). One execution_id repeating as a sweep re-send: with WARN detail reason append_refused it is capacity shedding if the writer's shed counters rise at its re-send timestamps, otherwise at most a SUSPECTED leaked dedupe claim (undecided: no current signal proves a post-claim append failure); any other reason is a degraded receipt, where that test does not apply (runbook, \"One execution_id repeating\"); any capacity change needs the owner's OK. Start with: #664 build and sweep armed (steps 1-2), then `noetl_ehdb_mirror_repair_total` by outcome (step 3): `repaired` = emit path losing events, sweep closing them in aggregate (correlation, not proof for one execution: runbook step 9); `partial` / `authoritative_read_failed` = not closing.\n\nRunbook: https://github.com/noetl/ops/blob/main/runbooks/noetl-ehdb-mirror-sweep-gaps.md#ehdbmirrorsweepgaps  Refs noetl/ops#427, noetl/server#664, noetl/server#651."
+    },
+    {
+      "displayName": "NoETL EHDB: mirror repair sweep keeps finding missing event-log tier events",
+      "query": "sum by (cluster, namespace, pod) (increase(noetl_ehdb_mirror_repair_missing_events_detected_total[30m])) > 50",
+      "duration": "3600s",
+      "evaluationInterval": "60s",
+      "severity": "WARNING",
+      "priority": "p3",
+      "documentation": "⚠ STAGED, NOT APPLIED (noetl/ops#427): lives in ci/monitoring/alertpolicies.staged-ops427.json, which apply-alertpolicies.sh does not read. Gated on noetl/server#664 merged AND running in prod, and on the threshold being re-set from a prod baseline.\n\nWHAT IT MEANS: the size companion of the sweep gaps policy. `noetl_ehdb_mirror_repair_missing_events_detected_total` is increased by the number of repairable missing events each sweep candidate's pre-repair check found (same exclusions: sweep only, no currently known oversize ids, not the operator endpoint). It fires when a few executions miss many events (fan-out). OBSERVATIONS PER SWEEP PASS, not incidents: an event still missing is counted again on each pass that selects its execution (normally about 15 passes per 30 min). Sweep coverage caveat: a gap is counted only while its execution is a sweep candidate (at most 25 per pass: hints, then the newest execution ids with events in the 180 min lookback), so a stuck gap can drop out and never fire this; zero detections means \"not observed\".\n\nTHRESHOLD (PROVISIONAL): > 50 missing events in 30 min, held 60 min. #651 left 1-11 events missing per execution. Re-set from a prod baseline together with the gaps threshold; approximate examples in the runbook.\n\nSETTLE WINDOW: `increase(...[30m])` must stay above 50 continuously for 3600s, and that stretch includes the trailing tail of the 30m range vector: the increase stays above 50 for up to ~30 min after detections stop arriving. So a burst shorter than ~30 min cannot fire it, roughly 30+ minutes of arrivals can be enough, and the page can arrive up to ~30 min after detections have stopped. A page does not prove it is still happening: read the raw counter (runbook Triage steps 1 and 3).\n\nSEVERITY: WARNING / p3. `noetl.event` is intact and the sweep re-sends from it; no other policy is a guaranteed backstop for sweep-found gaps.\n\nFIRST CHECK: runbook Triage (read-only; never call the repair endpoint to diagnose). One execution_id repeating as a sweep re-send: with WARN detail reason append_refused it is capacity shedding if the writer's shed counters rise at its re-send timestamps, otherwise at most a SUSPECTED leaked dedupe claim (undecided: no current signal proves a post-claim append failure); any other reason is a degraded receipt, where that test does not apply (runbook, \"One execution_id repeating\"); any capacity change needs the owner's OK. High missing events with few gaps points at a few large executions; compare `noetl_ehdb_eventlog_mirror_attempt_total{outcome=\"append_refused\"}`.\n\nRunbook: https://github.com/noetl/ops/blob/main/runbooks/noetl-ehdb-mirror-sweep-gaps.md#ehdbmirrorsweepmissingevents  Refs noetl/ops#427, noetl/server#664, noetl/server#651."
+    },
+    {
+      "displayName": "NoETL EHDB: event-log mirror deliveries ending unverified",
+      "query": "sum by (cluster, namespace, pod) (increase(noetl_ehdb_eventlog_mirror_total{outcome=\"unverified\"}[30m])) > 10",
+      "duration": "3600s",
+      "evaluationInterval": "60s",
+      "severity": "WARNING",
+      "priority": "p3",
+      "documentation": "⚠ STAGED, NOT APPLIED (noetl/ops#427): lives in ci/monitoring/alertpolicies.staged-ops427.json, which apply-alertpolicies.sh does not read. Gated on noetl/server#664 merged AND running in prod, and on the threshold being re-set from a prod baseline.\n\nWHAT IT MEANS: `unverified` is a terminal outcome of the server's event-log mirror (new in #664), counted in EVENTS. A delivery ends `unverified` on a negative 2xx receipt after an ambiguous earlier attempt, or on a repair re-send's first negative receipt. The receipt may be a dedupe reply for a record that already landed, so it is not `dropped`; it hints the sweep (except sweep re-sends). Read it with `dropped` as one terminal-failure family; `dropped` has no policy of its own (it hints the sweep, so it surfaces only via the gap policies). A sweep re-send refused again adds its event count on every pass that selects the execution. Quiet sweep-gap policies or zero gap detections do not prove the events are in the tier: the sweep examines at most 25 executions per pass.\n\nTHRESHOLD (PROVISIONAL): > 10 events in 30 min, held 60 min. No baseline exists (the outcome is new in #664); 10 is a placeholder above one small batch. Re-set from a prod baseline.\n\nSETTLE WINDOW: `increase(...[30m])` must stay above 10 continuously for 3600s, and that stretch includes the trailing tail of the 30m range vector: the increase stays above 10 for up to ~30 min after unverified events stop arriving. So a burst shorter than ~30 min cannot fire it, roughly 30+ minutes of arrivals can be enough, and the page can arrive up to ~30 min after unverified events have stopped. A page does not prove it is still happening: read the raw counter (runbook Triage steps 1 and 3).\n\nSEVERITY: WARNING / p3. Nothing is lost from `noetl.event`; live and operator-repair deliveries hint the sweep, sweep-origin re-sends do not; no other policy is a guaranteed backstop.\n\nFIRST CHECK: runbook Triage (read-only; never call the repair endpoint to diagnose). One execution_id repeating as a sweep re-send: with WARN detail reason append_refused it is capacity shedding if the writer's shed counters rise at its re-send timestamps, otherwise at most a SUSPECTED leaked dedupe claim (undecided: no current signal proves a post-claim append failure); any other reason is a degraded receipt, where that test does not apply (runbook, \"One execution_id repeating\"); any capacity change needs the owner's OK. Start with the `negative 2xx receipt` WARN lines (step 5; 5c gives the receipt reason) and the writer's shed counters (step 6).\n\nRunbook: https://github.com/noetl/ops/blob/main/runbooks/noetl-ehdb-mirror-sweep-gaps.md#ehdbmirrorunverified  Refs noetl/ops#427, noetl/server#664, noetl/server#651."
+    }
+  ]
+}

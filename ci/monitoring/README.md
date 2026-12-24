@@ -136,6 +136,73 @@ channel, repeat the test rather than inferring:
 Cloud Monitoring does not log incidents to Cloud Logging by default, so the
 mailbox is the only signal — there is nothing to grep for.
 
+## Staged policies: `alertpolicies.staged-ops427.json` (not applied)
+
+[`alertpolicies.staged-ops427.json`](alertpolicies.staged-ops427.json) holds
+three policies for [noetl/ops#427](https://github.com/noetl/ops/issues/427):
+the mirror repair sweep's gap counters
+(`noetl_ehdb_mirror_repair_gaps_detected_total`,
+`noetl_ehdb_mirror_repair_missing_events_detected_total`) and
+`noetl_ehdb_eventlog_mirror_total{outcome="unverified"}`.
+
+**Why a separate file.** Those series only exist once
+[noetl/server#664](https://github.com/noetl/server/pull/664) is merged and
+running in prod, and the thresholds are provisional until a baseline is
+measured there. `apply-alertpolicies.sh` reads **only** `alertpolicies.json`,
+so keeping the policies in a separate file is the gate: neither a full apply
+nor an `--only` apply can create them.
+
+**Gated on:** #664 merged **and** running in prod, plus thresholds re-set from
+a prod baseline. **Promotion:** move the policies, unchanged in shape, into
+`alertpolicies.json` in a follow-up PR, run `check-alertpolicies.sh`, and apply
+only with the owner's OK.
+
+**Not covered by a policy:** `noetl_ehdb_eventlog_mirror_total{outcome="dropped"}`
+has no alert policy of its own, live or staged. A `dropped` delivery hints the
+sweep, so it surfaces only indirectly, through the sweep-gap policies. Adding a
+`dropped` policy is an owner decision and is not part of #427.
+
+### Merged-copy check
+
+This is the one copy of the script and its explanation; the runbook and the
+staged file's `_comment` point here. CI checks only
+`alertpolicies.json`, so nothing validates the staged file automatically.
+**This stays a manual check on purpose in #427.** That PR does not touch
+`.github/workflows`. Whether to add this check as a CI step (lint-class, it
+applies nothing) is left to a separate decision. Run it from the repo root
+whenever either file changes:
+
+```bash
+(
+python3 -m json.tool ci/monitoring/alertpolicies.staged-ops427.json >/dev/null || exit 1
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+python3 - "$tmp/merged.json" <<'PY'
+import json, sys
+a = json.load(open("ci/monitoring/alertpolicies.json"))
+b = json.load(open("ci/monitoring/alertpolicies.staged-ops427.json"))
+a["policies"] += b["policies"]
+json.dump(a, open(sys.argv[1], "w"), indent=2, ensure_ascii=False)
+PY
+FILE="$tmp/merged.json" bash ci/monitoring/check-alertpolicies.sh
+)
+```
+
+It checks that the staged file parses, merges its policies into a temporary
+copy of `alertpolicies.json` (no committed file is written) and runs every
+checker rule on the result, including the duplicate-displayName check, so a
+name collision with a live policy shows up before promotion. The block runs
+in a subshell `( … )`, so its `trap` removes the temporary directory as soon
+as it finishes and does not replace an EXIT trap in your shell. It does
+**not** check PromQL syntax (the checker only requires a metric-shaped name in
+each `query`), so during the baseline, run each staged query read-only in
+Cloud Monitoring → Metrics Explorer → PromQL to confirm it parses. Running the
+checker on the staged file directly is not a useful check: its parser sanity
+guard fails any file with fewer than 10 policies before the other rules run.
+
+Runbook:
+[runbooks/noetl-ehdb-mirror-sweep-gaps.md](../../runbooks/noetl-ehdb-mirror-sweep-gaps.md),
+which also covers the `NOETL_EHDB_TIER_MAX_INFLIGHT` review on the writer.
+
 ## Capacity and restart runbook
 
 The two capacity policies (`NoETL capacity: regional SSD quota has no room for
